@@ -1,0 +1,4 @@
+.build/
+.blood/
+vendor/lib/*.dylib
+.DS_Store

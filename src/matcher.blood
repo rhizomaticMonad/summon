@@ -1,0 +1,594 @@
+namespace summon
+
+pub struct Candidate {
+    pub kind: i32
+    pub pid: i32
+    pub win_idx: i32
+    pub is_min: bool
+    pub app_name: str
+    pub title: str
+    pub path: str
+    pub keys: Vec<str>
+}
+
+pub enum Decision {
+    None
+    Candidates { pub prefix: str, pub top: Vec<Candidate> }
+    Snap { pub cand: Candidate, pub reason: str }
+}
+
+pub fn candidate_label(c: Candidate) -> str {
+    if c.kind == KIND_WINDOW && !c.title.is_empty() && to_lower_ascii(c.title) != to_lower_ascii(c.app_name) {
+        return "${c.app_name} - ${c.title}"
+    }
+    c.app_name.clone()
+}
+
+pub fn candidate_clone(c: Candidate) -> Candidate {
+    let ks: Vec<str> = []
+    for k in c.keys { ks.push(k.clone()) }
+    Candidate {
+        kind: c.kind
+        pid: c.pid
+        win_idx: c.win_idx
+        is_min: c.is_min
+        app_name: c.app_name.clone()
+        title: c.title.clone()
+        path: c.path.clone()
+        keys: ks
+    }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+pub fn compact(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = lower_byte(s.byte(i))
+        if is_ascii_alnum(b) { out.push_byte(b) }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+priv fn tokens(s: str) -> Vec<str> {
+    let res: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = lower_byte(s.byte(i))
+        if is_ascii_alnum(b) {
+            cur.push_byte(b)
+        } else if !cur.is_empty() {
+            let tok = cur.to_str() catch { _ => "" }
+            if !tok.is_empty() { res.push(tok) }
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        let tok = cur.to_str() catch { _ => "" }
+        if !tok.is_empty() { res.push(tok) }
+    }
+    res
+}
+
+priv fn is_trim_punct(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        || b == 46u8 || b == 44u8 || b == 33u8 || b == 63u8
+        || b == 58u8 || b == 59u8 || b == 34u8 || b == 39u8
+        || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8
+        || b == 123u8 || b == 125u8 || b == 45u8
+}
+
+priv fn trim_punct(s: str) -> str {
+    let lo: u64 = 0u64
+    let hi: u64 = s.len()
+    while lo < hi && is_trim_punct(s.byte(lo)) { lo += 1u64 }
+    while hi > lo && is_trim_punct(s.byte(hi - 1u64)) { hi -= 1u64 }
+    if lo == 0u64 && hi == s.len() { return s.clone() }
+    s[lo..hi].clone()
+}
+
+priv fn push_unique(mut ks: Vec<str>, k: str) {
+    if k.is_empty() { return }
+    for existing in ks {
+        if existing == k { return }
+    }
+    ks.push(k.clone())
+}
+
+priv fn is_ignored_app(lower: str) -> bool {
+    lower == "claude code url handler"
+        || lower == "karabiner-eventviewer"
+        || lower == "karabiner-virtualhiddevice-manager"
+        || lower == "cuadriver"
+        || lower == "middleclick"
+}
+
+priv fn add_aliases(lower: str, mut ks: Vec<str>) {
+    if lower == "google chrome" { push_unique(mut ks, "chrome"); push_unique(mut ks, "googlechrome") }
+    else if lower == "microsoft word" { push_unique(mut ks, "word"); push_unique(mut ks, "msword") }
+    else if lower == "adobe photoshop 2027" { push_unique(mut ks, "photoshop") }
+    else if lower == "adobe after effects 2026" { push_unique(mut ks, "aftereffects") }
+    else if lower == "adobe premiere pro 2027" { push_unique(mut ks, "premiere"); push_unique(mut ks, "premierepro") }
+    else if lower == "adobe media encoder 2027" { push_unique(mut ks, "mediaencoder") }
+    else if lower == "adobe creative cloud" { push_unique(mut ks, "creativecloud") }
+    else if lower == "system settings" { push_unique(mut ks, "settings"); push_unique(mut ks, "preferences"); push_unique(mut ks, "systempreferences") }
+    else if lower == "messages" { push_unique(mut ks, "imessage"); push_unique(mut ks, "messages") }
+    else if lower == "iphone mirroring" { push_unique(mut ks, "iphone"); push_unique(mut ks, "iphonemirroring") }
+    else if lower == "visual studio code" { push_unique(mut ks, "vscode"); push_unique(mut ks, "code") }
+    else if lower == "ghostty" { push_unique(mut ks, "ghostty"); push_unique(mut ks, "ghosty"); push_unique(mut ks, "ghosttea") }
+    else if lower == "tldraw office" { push_unique(mut ks, "tldraw"); push_unique(mut ks, "tldrawoffice") }
+    else if lower == "antigravity" { push_unique(mut ks, "antigravity"); push_unique(mut ks, "antigrav") }
+    else if lower == "opencode" { push_unique(mut ks, "opencode") }
+    else if lower == "voice memos" { push_unique(mut ks, "voicememos"); push_unique(mut ks, "voicememo") }
+    else if lower == "chatgpt" { push_unique(mut ks, "chatgpt") }
+    else if lower == "activity monitor" { push_unique(mut ks, "activitymonitor"); push_unique(mut ks, "activity") }
+    else if lower == "karabiner-elements" { push_unique(mut ks, "karabiner") }
+    else if lower == "grok build" { push_unique(mut ks, "grok"); push_unique(mut ks, "grokbuild") }
+    else if lower == "hermes agent" { push_unique(mut ks, "hermes"); push_unique(mut ks, "hermesagent") }
+    else if lower == "github desktop" { push_unique(mut ks, "githubdesktop"); push_unique(mut ks, "github") }
+    else if lower == "xcode" { push_unique(mut ks, "xcode") }
+}
+
+priv fn keys_for_app(name: str) -> Vec<str> {
+    let lower = to_lower_ascii(name)
+    let ks: Vec<str> = []
+    push_unique(mut ks, compact(name))
+    add_aliases(lower, mut ks)
+
+    let ws = tokens(name)
+    if ws.len() > 1u64 && ws[0] == "adobe" {
+        let joined = ""
+        for i in 1u64..ws.len() {
+            let w = ws[i]
+            let is_year = w.len() == 4u64
+                && is_ascii_digit(w.byte(0)) && is_ascii_digit(w.byte(1))
+                && is_ascii_digit(w.byte(2)) && is_ascii_digit(w.byte(3))
+            if !is_year { joined.push(w) }
+        }
+        push_unique(mut ks, joined)
+    }
+    ks
+}
+
+priv fn is_stopword2(p: str) -> bool {
+    if p.len() != 2u64 { return false }
+    p == "an" || p == "as" || p == "at" || p == "be" || p == "by" || p == "do" || p == "go"
+        || p == "ha" || p == "he" || p == "hi" || p == "if" || p == "in" || p == "is" || p == "it"
+        || p == "me" || p == "my" || p == "no" || p == "of" || p == "oh" || p == "ok" || p == "on"
+        || p == "or" || p == "so" || p == "to" || p == "uh" || p == "um" || p == "up" || p == "us"
+        || p == "we" || p == "ah" || p == "eh" || p == "er" || p == "ch" || p == "sh" || p == "th"
+        || p == "wh" || p == "st" || p == "pr" || p == "tr" || p == "co" || p == "ca" || p == "ma"
+        || p == "di" || p == "re" || p == "se"
+}
+
+priv fn strip_leading_verb(lower: str) -> str {
+    let verbs = ["switch to ", "go to ", "open ", "focus ", "show ", "launch ", "hey "]
+    for v in verbs {
+        if lower.starts_with(v) && lower.len() > v.len() {
+            let rest = trim_punct(lower[v.len()..lower.len()].clone())
+            if !rest.is_empty() { return rest }
+        }
+    }
+    lower.clone()
+}
+
+priv fn normalize_input(raw: str, apps: Vec<Candidate>) -> (str, str) {
+    let lower = to_lower_ascii(trim_punct(raw))
+    if lower.is_empty() { return ("", "") }
+    let raw_c = compact(lower)
+    let raw_hit = false
+    if raw_c.len() >= 2u64 {
+        for c in apps {
+            for k in c.keys {
+                if k.starts_with(raw_c) || k == raw_c {
+                    raw_hit = true
+                    break
+                }
+            }
+            if raw_hit { break }
+        }
+    }
+    let cleaned = if raw_hit { lower } else { strip_leading_verb(lower) }
+    (cleaned.clone(), compact(cleaned))
+}
+
+priv fn try_phonetic_map(p: str, from: str, to: str, mut out: Vec<str>) {
+    if p.starts_with(from) {
+        let mapped = "${to}${p[from.len()..p.len()]}"
+        push_unique(mut out, mapped)
+    } else if from.starts_with(p) && p.len() >= 4u64 {
+        push_unique(mut out, to.clone())
+    }
+}
+
+priv fn expanded_prefixes(p: str) -> Vec<str> {
+    let out: Vec<str> = [p.clone()]
+    if p.len() >= 3u64 {
+        try_phonetic_map(p, "auntigrav", "antigrav", mut out)
+        try_phonetic_map(p, "aunti", "anti", mut out)
+        try_phonetic_map(p, "andigrav", "antigrav", mut out)
+        try_phonetic_map(p, "absid", "obsid", mut out)
+        try_phonetic_map(p, "ubsid", "obsid", mut out)
+        try_phonetic_map(p, "gost", "ghost", mut out)
+        try_phonetic_map(p, "gos", "ghos", mut out)
+        try_phonetic_map(p, "saphar", "safar", mut out)
+        try_phonetic_map(p, "sufar", "safar", mut out)
+        try_phonetic_map(p, "chrom", "chrome", mut out)
+        try_phonetic_map(p, "chatgp", "chatgpt", mut out)
+        try_phonetic_map(p, "openco", "opencode", mut out)
+        try_phonetic_map(p, "opnco", "opencode", mut out)
+        try_phonetic_map(p, "discor", "discord", mut out)
+        try_phonetic_map(p, "spotif", "spotify", mut out)
+        try_phonetic_map(p, "voicem", "voicememo", mut out)
+        try_phonetic_map(p, "imessa", "imessage", mut out)
+        try_phonetic_map(p, "iph", "iphone", mut out)
+        try_phonetic_map(p, "vsco", "vscode", mut out)
+    }
+    out
+}
+
+priv fn key_matches_any(keys: Vec<str>, prefixes: Vec<str>) -> bool {
+    for k in keys {
+        for pref in prefixes {
+            if k.starts_with(pref) { return true }
+        }
+    }
+    false
+}
+
+priv fn has_phonetic_twin_rival(sole: Candidate, p: str, apps: Vec<Candidate>) -> bool {
+    if p.len() != 2u64 { return false }
+    let b0 = p.byte(0)
+    let b1 = p.byte(1)
+    let alt0: u8 = if b0 == 99u8 { 107u8 } else if b0 == 107u8 { 99u8 } else if b0 == 102u8 { 112u8 } else if b0 == 112u8 { 102u8 } else { b0 }
+    for c in apps {
+        if c.pid == sole.pid && c.app_name == sole.app_name && c.kind == sole.kind { continue }
+        for k in c.keys {
+            if k.len() >= 2u64 && (k.byte(0) == b0 || k.byte(0) == alt0) && k.byte(1) == b1 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn levenshtein(a: str, b: str) -> i64 {
+    let al = a.len()
+    let bl = b.len()
+    if al == 0u64 { return bl.to_i64() }
+    if bl == 0u64 { return al.to_i64() }
+    let prev: Vec<i64> = Vec.with_capacity<i64>(bl + 1u64)
+    let curr: Vec<i64> = Vec.with_capacity<i64>(bl + 1u64)
+    for j in 0u64..=bl {
+        prev.push(j.to_i64())
+        curr.push(0i64)
+    }
+    for i in 1u64..=al {
+        curr.items.set(0u64, i.to_i64())
+        let ai = a.byte(i - 1u64)
+        for j in 1u64..=bl {
+            let cost: i64 = if ai == b.byte(j - 1u64) { 0i64 } else { 1i64 }
+            let del = prev[j] + 1i64
+            let ins = curr[j - 1u64] + 1i64
+            let sub = prev[j - 1u64] + cost
+            let m = if del < ins { del } else { ins }
+            curr.items.set(j, if sub < m { sub } else { m })
+        }
+        for j in 0u64..=bl {
+            prev.items.set(j, curr[j])
+        }
+    }
+    prev[bl]
+}
+
+pub fn parse_targets_tsv(tsv: str) -> (Vec<Candidate>, Vec<Candidate>) {
+    let apps: Vec<Candidate> = []
+    let wins: Vec<Candidate> = []
+    for line in tsv.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 7u64 { continue }
+        let kind = (std.num.parse_i64(cols[0]) catch { _ => 2i64 }).to_i32()
+        let pid = (std.num.parse_i64(cols[1]) catch { _ => 0i64 }).to_i32()
+        let win_idx = (std.num.parse_i64(cols[2]) catch { _ => -1i64 }).to_i32()
+        let is_min = cols[3] == "1"
+        let app_name = cols[4].clone()
+        let title = cols[5].clone()
+        let path = cols[6].clone()
+        if app_name.is_empty() { continue }
+        if is_ignored_app(to_lower_ascii(app_name)) { continue }
+
+        if kind == KIND_WINDOW {
+            let tc = compact(title)
+            if tc.len() < 3u64 { continue }
+            let ks: Vec<str> = [tc]
+            for tok in tokens(title) {
+                if tok.len() >= 4u64 { push_unique(mut ks, tok) }
+            }
+            wins.push(Candidate { kind, pid, win_idx, is_min, app_name, title, path, keys: ks })
+        } else {
+            apps.push(Candidate {
+                kind
+                pid
+                win_idx: -1i32
+                is_min: false
+                app_name: app_name.clone()
+                title: ""
+                path
+                keys: keys_for_app(app_name)
+            })
+        }
+    }
+    (apps, wins)
+}
+
+pub fn evaluate_incremental(raw_text: str, apps: Vec<Candidate>, windows: Vec<Candidate>) -> Decision {
+    let (_cleaned, p) = normalize_input(raw_text, apps)
+    if p.is_empty() { return .None }
+
+    if p.len() == 1u64 {
+        let top: Vec<Candidate> = []
+        for c in apps {
+            if c.kind == KIND_RUNNING_APP && key_matches_any(c.keys, [p.clone()]) {
+                top.push(candidate_clone(c))
+                if top.len() >= 3u64 { break }
+            }
+        }
+        if top.len() < 3u64 {
+            for c in apps {
+                if c.kind != KIND_RUNNING_APP && key_matches_any(c.keys, [p.clone()]) {
+                    top.push(candidate_clone(c))
+                    if top.len() >= 3u64 { break }
+                }
+            }
+        }
+        if top.is_empty() { return .None }
+        return .Candidates { prefix: p, top }
+    }
+
+    let prefixes = expanded_prefixes(p)
+    let app_matches: Vec<Candidate> = []
+    let run_matches: Vec<Candidate> = []
+
+    for c in apps {
+        if c.kind == KIND_RUNNING_APP && key_matches_any(c.keys, prefixes) {
+            app_matches.push(candidate_clone(c))
+            run_matches.push(candidate_clone(c))
+        }
+    }
+    for c in apps {
+        if c.kind != KIND_RUNNING_APP && key_matches_any(c.keys, prefixes) {
+            app_matches.push(candidate_clone(c))
+        }
+    }
+
+    let win_matches: Vec<Candidate> = []
+    if p.len() >= 4u64 {
+        for w in windows {
+            if key_matches_any(w.keys, prefixes) {
+                win_matches.push(candidate_clone(w))
+            }
+        }
+    }
+
+    let stop2 = p.len() == 2u64 && is_stopword2(p)
+
+    // Rule 1A: Unique App Prefix Collapse
+    if p.len() >= 2u64 && !stop2 && app_matches.len() == 1u64 {
+        let sole = candidate_clone(app_matches[0])
+        let win_conflict = false
+        if p.len() >= 4u64 {
+            for w in win_matches { if w.pid != sole.pid { win_conflict = true; break } }
+        }
+        if !win_conflict {
+            if p.len() >= 3u64 {
+                return .Snap { cand: sole, reason: "unique_prefix:$p" }
+            } else if sole.kind == KIND_RUNNING_APP && !has_phonetic_twin_rival(sole, p, apps) {
+                return .Snap { cand: sole, reason: "unique_prefix_2:$p" }
+            }
+        }
+    }
+
+    // Rule 1B: Unique RUNNING App Prefix Collapse
+    if p.len() >= 2u64 && !stop2 && run_matches.len() == 1u64 {
+        let sole_run = candidate_clone(run_matches[0])
+        let win_conflict = false
+        if p.len() >= 4u64 {
+            for w in win_matches { if w.pid != sole_run.pid { win_conflict = true; break } }
+        }
+        if !win_conflict {
+            if p.len() >= 3u64 {
+                return .Snap { cand: sole_run, reason: "unique_running:$p" }
+            } else if !has_phonetic_twin_rival(sole_run, p, apps) {
+                return .Snap { cand: sole_run, reason: "unique_running_2:$p" }
+            }
+        }
+    }
+
+    // Rule 2: Exact match with no rival
+    if p.len() >= 2u64 && !stop2 && app_matches.len() == 1u64 {
+        let sole = candidate_clone(app_matches[0])
+        for k in sole.keys {
+            if k == p {
+                return .Snap { cand: sole, reason: "exact:$p" }
+            }
+        }
+    }
+
+    // Rule 3: Unique Open Window Title Prefix
+    if p.len() >= 4u64 && app_matches.is_empty() && win_matches.len() == 1u64 {
+        return .Snap { cand: candidate_clone(win_matches[0]), reason: "unique_window:$p" }
+    }
+
+    let top: Vec<Candidate> = []
+    for c in app_matches {
+        if top.len() >= 3u64 { break }
+        top.push(candidate_clone(c))
+    }
+    for w in win_matches {
+        if top.len() >= 3u64 { break }
+        top.push(candidate_clone(w))
+    }
+    if top.is_empty() { return .None }
+    .Candidates { prefix: p, top }
+}
+
+pub fn evaluate_final(raw_text: str, apps: Vec<Candidate>, windows: Vec<Candidate>) -> Option<Candidate> {
+    let (cleaned, p) = normalize_input(raw_text, apps)
+    if p.is_empty() { return .None }
+    let qtoks = tokens(cleaned)
+    let prefixes = expanded_prefixes(p)
+
+    let best_score: i64 = 0i64
+    let best_cand: Option<Candidate> = .None
+    let best_rank: i64 = 9i64
+
+    for c in apps {
+        let is_run = c.kind == KIND_RUNNING_APP
+        let score: i64 = 0i64
+        for k in c.keys {
+            let exact = false
+            let pref_hit = false
+            for pref in prefixes {
+                if pref == k { exact = true }
+                if k.starts_with(pref) { pref_hit = true }
+            }
+            if exact {
+                let s = 1000i64 + (if is_run { 50i64 } else { 0i64 })
+                if s > score { score = s }
+            } else if pref_hit {
+                let extra: i64 = if k.len() > p.len() { (k.len() - p.len()).to_i64() } else { 0i64 }
+                let pen: i64 = if extra < 30i64 { extra } else { 30i64 }
+                let s = 850i64 + (if is_run { 50i64 } else { 0i64 }) - pen
+                if s > score { score = s }
+            } else if p.len() >= 4u64 {
+                let d = levenshtein(p, k)
+                let max_d: i64 = if p.len() >= 6u64 { 2i64 } else { 1i64 }
+                if d <= max_d {
+                    let s = 760i64 - d * 70i64 + (if is_run { 40i64 } else { 0i64 })
+                    if s > score { score = s }
+                }
+            }
+        }
+        let rank: i64 = if is_run { 0i64 } else { 2i64 }
+        if score >= 600i64 && (score > best_score || (score == best_score && rank < best_rank)) {
+            best_score = score
+            best_rank = rank
+            best_cand = .Some(candidate_clone(c))
+        }
+    }
+
+    for w in windows {
+        let score: i64 = 0i64
+        let tc = compact(w.title)
+        if p == tc {
+            score = 960i64
+        } else if p.len() >= 3u64 && !qtoks.is_empty() {
+            let tl = to_lower_ascii(w.title)
+            let comb = "${to_lower_ascii(w.app_name)} $tl"
+            let all_t = true
+            let all_c = true
+            for qt in qtoks {
+                if !tl.contains(qt) { all_t = false }
+                if !comb.contains(qt) { all_c = false }
+            }
+            if all_t {
+                score = 860i64 + (if w.is_min { 0i64 } else { 10i64 })
+            } else if qtoks.len() >= 2u64 && all_c {
+                score = 840i64 + (if w.is_min { 0i64 } else { 10i64 })
+            }
+        }
+        let rank: i64 = 1i64
+        if score >= 600i64 && (score > best_score || (score == best_score && rank < best_rank)) {
+            best_score = score
+            best_rank = rank
+            best_cand = .Some(candidate_clone(w))
+        }
+    }
+
+    best_cand
+}
+
+priv fn mk_test_app(kind: i32, pid: i32, name: str) -> Candidate {
+    Candidate { kind, pid, win_idx: -1i32, is_min: false, app_name: name.clone(), title: "", path: "", keys: keys_for_app(name) }
+}
+
+test "midword unique prefix and running tiebreak" {
+    let apps: Vec<Candidate> = [
+        mk_test_app(KIND_RUNNING_APP, 10i32, "Obsidian"),
+        mk_test_app(KIND_INSTALLED_APP, 0i32, "OBS"),
+        mk_test_app(KIND_RUNNING_APP, 11i32, "Safari"),
+        mk_test_app(KIND_RUNNING_APP, 12i32, "Antigravity"),
+        mk_test_app(KIND_INSTALLED_APP, 0i32, "Disk Utility"),
+        mk_test_app(KIND_RUNNING_APP, 13i32, "Discord"),
+    ]
+    let wins: Vec<Candidate> = []
+
+    match evaluate_incremental("obs", apps, wins) {
+        .Snap { cand, .. } => assert cand.app_name == "Obsidian"
+        _ => assert false
+    }
+    match evaluate_incremental("sa", apps, wins) {
+        .Snap { cand, .. } => assert cand.app_name == "Safari"
+        _ => assert false
+    }
+    match evaluate_incremental("anti", apps, wins) {
+        .Snap { cand, .. } => assert cand.app_name == "Antigravity"
+        _ => assert false
+    }
+    match evaluate_incremental("dis", apps, wins) {
+        .Snap { cand, .. } => assert cand.app_name == "Discord"
+        _ => assert false
+    }
+}
+
+test "stopwords and phonetic twin guard" {
+    let apps: Vec<Candidate> = [
+        mk_test_app(KIND_RUNNING_APP, 1i32, "Chrome"),
+        mk_test_app(KIND_RUNNING_APP, 2i32, "Karabiner-Elements"),
+        mk_test_app(KIND_RUNNING_APP, 3i32, "ChatGPT"),
+        mk_test_app(KIND_RUNNING_APP, 4i32, "Notes"),
+    ]
+    let wins: Vec<Candidate> = []
+
+    // "ch" is a stopword2 -> must wait
+    assert !(evaluate_incremental("ch", apps, wins) is .Snap { .. })
+    // "no" is a stopword2 -> must wait
+    assert !(evaluate_incremental("no", apps, wins) is .Snap { .. })
+    // "he" is a stopword2 -> must wait
+    assert !(evaluate_incremental("he", apps, wins) is .Snap { .. })
+}
+
+test "release fallback and nomatch" {
+    let apps: Vec<Candidate> = [
+        mk_test_app(KIND_RUNNING_APP, 10i32, "Obsidian"),
+        mk_test_app(KIND_RUNNING_APP, 11i32, "Notes"),
+    ]
+    let wins: Vec<Candidate> = []
+    match evaluate_final("subsidian", apps, wins) {
+        .Some(c) => assert c.app_name == "Obsidian"
+        .None => assert false
+    }
+    match evaluate_final("hello world", apps, wins) {
+        .None => assert true
+        .Some(_) => assert false
+    }
+}

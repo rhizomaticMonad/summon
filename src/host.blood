@@ -1,0 +1,156 @@
+namespace summon
+
+// Event codes matching host/sm_host.h
+pub const EV_NONE: i32            = 0i32
+pub const EV_TRIGGER_DOWN: i32    = 1i32
+pub const EV_TRIGGER_UP: i32      = 2i32
+pub const EV_TRIGGER_CANCEL: i32  = 3i32
+pub const EV_ASR_PARTIAL: i32     = 4i32
+pub const EV_ASR_FINAL: i32       = 5i32
+pub const EV_MENU_HISTORY: i32    = 6i32
+pub const EV_MENU_SETTINGS: i32   = 7i32
+pub const EV_MENU_PREVIEW: i32    = 8i32
+pub const EV_MENU_RELOAD: i32     = 9i32
+pub const EV_MENU_QUIT: i32       = 10i32
+pub const EV_PERM_CHANGED: i32    = 11i32
+pub const EV_ENGINE_READY: i32    = 12i32
+pub const EV_TARGETS_CHANGED: i32 = 13i32
+pub const EV_KEY_CAPTURED: i32    = 14i32
+pub const EV_MODEL_STATE: i32     = 15i32
+
+// Permission bitmask matching host/sm_host.h
+pub const PERM_MIC_AUTH: i32      = 1i32
+pub const PERM_MIC_DENIED: i32    = 2i32
+pub const PERM_AX: i32            = 4i32
+pub const PERM_LISTEN: i32        = 8i32
+pub const PERM_AUDIO_RUNNING: i32 = 16i32
+pub const PERM_TAP_RUNNING: i32   = 32i32
+pub const PERM_TAP_ACTIVE: i32    = 64i32
+
+// Candidate kinds matching host/sm_host.h
+pub const KIND_RUNNING_APP: i32   = 0i32
+pub const KIND_WINDOW: i32        = 1i32
+pub const KIND_INSTALLED_APP: i32 = 2i32
+
+// Rim material IDs matching Blood Hex hex_hud.metal + Custom RGB rim
+pub const RIM_SANGUINE: i32 = 49i32
+pub const RIM_PEARL: i32    = 27i32
+pub const RIM_PRISM: i32    = 47i32
+pub const RIM_CUSTOM: i32   = 51i32
+
+// Hotkey kinds
+pub const KEY_LEFT_OPT: i32   = 0i32
+pub const KEY_RIGHT_OPT: i32  = 1i32
+pub const KEY_LEFT_CMD: i32   = 2i32
+pub const KEY_RIGHT_CMD: i32  = 3i32
+pub const KEY_LEFT_CTRL: i32  = 4i32
+pub const KEY_RIGHT_CTRL: i32 = 5i32
+pub const KEY_FN: i32         = 6i32
+pub const KEY_CUSTOM: i32     = 7i32
+
+// Hotkey modes
+pub const MODE_HOLD: i32       = 0i32
+pub const MODE_DOUBLE_TAP: i32 = 1i32
+
+// Model states
+pub const MODEL_ERROR: i32       = -1i32
+pub const MODEL_MISSING: i32     = 0i32
+pub const MODEL_DOWNLOADING: i32 = 1i32
+pub const MODEL_READY: i32       = 2i32
+
+// HUD positions
+pub const HUD_POS_TOP: i32    = 0i32
+pub const HUD_POS_BOTTOM: i32 = 1i32
+
+// Shared 96-byte @repr(C) spring state stepped at 240Hz by Blood
+@repr(C) @derive(Copy)
+pub struct HudSpring {
+    pub pill_w: f32
+    pub pill_w_vel: f32
+    pub target_w: f32
+    pub reveal: f32
+    pub reveal_vel: f32
+    pub target_reveal: f32
+    pub slide_y: f32
+    pub slide_y_vel: f32
+    pub target_slide_y: f32
+    pub dock_t: f32
+    pub voice: f32
+    pub pulse: f32
+    pub target_level: f32
+    pub phase: f32
+    pub sanguine_w: f32
+    pub target_sanguine: f32
+    pub sent_w: f32
+    pub target_sent: f32
+    pub sent_voice: f32
+    pub amber_w: f32
+    pub target_amber: f32
+    pub rim_mat: i32
+    pub active: i32
+    pub pad0: i32
+}
+
+pub extern service SmHost {
+    // Sherpa-ONNX portable C bridge
+    fn asr_create(model_dir: [u8]) -> u64 = "sm_asr_create"
+    fn asr_destroy(rec: u64) = "sm_asr_destroy"
+    fn asr_vocab_count(model_dir: [u8]) -> i32 = "sm_asr_vocab_count"
+    fn asr_stream_new(rec: u64) -> u64 = "sm_asr_stream_new"
+    fn asr_stream_free(stream: u64) = "sm_asr_stream_free"
+    fn asr_feed(rec: u64, stream: u64, samples: [f32], mut text_out: [u8], mut dec_ms_out: f64) -> i32 = "sm_asr_feed"
+    fn asr_flush(rec: u64, stream: u64, mut text_out: [u8]) -> i32 = "sm_asr_flush"
+    fn wav_read_16k_mono(path: [u8], mut out: [f32]) -> i32 = "sm_wav_read_16k_mono"
+
+    // Host lifecycle, wakeup, logging, paths
+    fn init() -> i32 = "sm_host_init"
+    fn shutdown() = "sm_host_shutdown"
+    fn wake_fd() -> i32 = "sm_host_wake_fd"
+    fn poll_event(mut ev_kind: i32, mut ev_gen: u64, mut ev_arg: i32, mut text_out: [u8]) -> i32 = "sm_host_poll_event"
+    fn log(msg: [u8]) = "sm_host_log"
+    fn now_ms() -> u64 = "sm_host_now_ms"
+    fn unix_sec() -> u64 = "sm_host_unix_sec"
+    fn data_dir(mut out: [u8]) -> i32 = "sm_host_data_dir"
+
+    // Permissions, login item, & window helpers
+    fn perm_flags() -> i32 = "sm_host_perm_flags"
+    fn request_mic() = "sm_host_request_mic"
+    fn request_ax() = "sm_host_request_ax"
+    fn request_listen() = "sm_host_request_listen"
+    fn reveal_app() = "sm_host_reveal_app"
+    fn ensure_armed() = "sm_host_ensure_armed"
+    fn set_dock_visible(visible: i32) = "sm_host_set_dock_visible"
+    fn activate_front() = "sm_host_activate_front"
+    fn set_status_ready(ready: i32) = "sm_host_set_status_ready"
+    fn set_status_text(msg: [u8]) = "sm_host_set_status_text"
+    fn get_launch_at_login() -> i32 = "sm_host_get_launch_at_login"
+    fn set_launch_at_login(enabled: i32) = "sm_host_set_launch_at_login"
+
+    // Configurable trigger hotkey & capture
+    fn set_hotkey(kind: i32, keycode: i32, mods: u32, mode: i32) = "sm_host_set_hotkey"
+    fn begin_key_capture() = "sm_host_begin_key_capture"
+    fn cancel_key_capture() = "sm_host_cancel_key_capture"
+
+    // First-run model download
+    fn model_status() -> i32 = "sm_host_model_status"
+    fn model_progress() -> i32 = "sm_host_model_progress"
+    fn start_model_download() = "sm_host_start_model_download"
+
+    // App/window scanning & activation
+    fn scan_targets(mut out: [u8]) -> i32 = "sm_host_scan_targets"
+    fn activate_target(kind: i32, pid: i32, win_idx: i32, path: [u8]) = "sm_host_activate_target"
+
+    // Background ASR control
+    fn asr_begin(gen: u64) = "sm_host_asr_begin"
+    fn asr_end_flush(gen: u64) = "sm_host_asr_end_flush"
+    fn asr_cancel(gen: u64) = "sm_host_asr_cancel"
+
+    // Fixed-canvas 588x120 120Hz HUD control
+    fn hud_set_style(rim_mat: i32, r: f32, g: f32, b: f32, glow_gain: f32, hud_pos: i32) = "sm_hud_set_style"
+    fn hud_arm_listen() = "sm_hud_arm_listen"
+    fn hud_update_partial(primary: [u8], secondary: [u8]) = "sm_hud_update_partial"
+    fn hud_snap(title: [u8], secondary: [u8], icon_path: [u8], pid: i32) = "sm_hud_snap"
+    fn hud_no_match(heard: [u8]) = "sm_hud_no_match"
+    fn hud_cancel() = "sm_hud_cancel"
+    fn hud_preview() = "sm_hud_preview"
+}

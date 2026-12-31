@@ -1,0 +1,29 @@
+Package {
+    name: "summon"
+    version: "0.2.0"
+    entry: "summon.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    ffi: Ffi {
+        symbols: ["sm_*"]
+        macos: Link {
+            c_sources: ["host/sherpa_bridge.c", "host/mac_host.m"]
+            include_dirs: ["host", "vendor/include"]
+            c_flags: ["-fobjc-arc", "-O2"]
+            frameworks: [
+                "Cocoa",
+                "AppKit",
+                "AVFoundation",
+                "ApplicationServices",
+                "Carbon",
+                "Metal",
+                "QuartzCore",
+                "CoreVideo",
+            ]
+        }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

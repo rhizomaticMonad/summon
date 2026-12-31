@@ -1,0 +1,581 @@
+namespace summon
+
+priv fn log_line(s: str) needs { SmHost } {
+    let b = std.bytes.of_str(s)
+    SmHost.log(b.items.view_of())
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn stdout_str(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try {
+        std.sys.Stdio.write_out(b.items.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn buf_to_str(buf: Vec<u8>, n: i32) -> str {
+    if n <= 0i32 { return "" }
+    let len = n.to_u64()
+    if len > buf.len() { return "" }
+    std.text.from_utf8_lossy(buf.items.view_of()[0u64..len])
+}
+
+priv fn get_data_dir() -> str needs { SmHost } {
+    let buf = Vec.filled<u8>(1024u64, 0u8)
+    let n = SmHost.data_dir(mut buf.items.slice_mut(0u64, buf.len()))
+    buf_to_str(buf, n)
+}
+
+priv fn apply_config_to_host(cfg: Config) needs { SmHost } {
+    SmHost.set_hotkey(cfg.hotkey_kind, cfg.hotkey_keycode, cfg.hotkey_mods, cfg.hotkey_mode)
+    SmHost.hud_set_style(cfg.rim_mat, cfg.custom_r, cfg.custom_g, cfg.custom_b, cfg.glow_gain, cfg.hud_pos)
+    let st = if cfg.did_complete_setup { "Ready · ${format_hotkey_full(cfg)}" } else { format_hotkey_full(cfg) }
+    let b = str_bytes(st)
+    SmHost.set_status_text(b.items.view_of())
+}
+
+priv fn persist_cfg(s: AppState) needs { SmHost, std.sys.Fs } {
+    save_config(s.data_dir, s.cfg)
+    apply_config_to_host(s.cfg)
+}
+
+priv fn refresh_targets(mut s: AppState) needs { SmHost } {
+    let buf = Vec.filled<u8>(131072u64, 0u8)
+    let n = SmHost.scan_targets(mut buf.items.slice_mut(0u64, buf.len()))
+    if n <= 0i32 { return }
+    let tsv = buf_to_str(buf, n)
+    let (apps, wins) = parse_targets_tsv(tsv)
+    s.apps = move apps
+    s.windows = move wins
+}
+
+priv fn sync_perms(mut s: AppState) needs { SmHost } {
+    SmHost.ensure_armed()
+    let flags = SmHost.perm_flags()
+    s.mic_auth = (flags & PERM_MIC_AUTH) != 0i32
+    s.mic_denied = (flags & PERM_MIC_DENIED) != 0i32
+    s.ax_ok = (flags & PERM_AX) != 0i32
+    s.listen_ok = (flags & PERM_LISTEN) != 0i32
+    s.audio_running = (flags & PERM_AUDIO_RUNNING) != 0i32
+    s.tap_running = (flags & PERM_TAP_RUNNING) != 0i32
+    s.tap_active = (flags & PERM_TAP_ACTIVE) != 0i32
+    s.model_status = SmHost.model_status()
+    s.model_progress = SmHost.model_progress()
+    s.now_sec = SmHost.unix_sec()
+
+    let ready = s.mic_auth && s.ax_ok && s.audio_running && s.tap_running
+    SmHost.set_status_ready(if ready { 1i32 } else { 0i32 })
+    let st_txt = if ready {
+        "Ready · ${format_hotkey_full(s.cfg)}"
+    } else if s.model_status == MODEL_DOWNLOADING {
+        "Downloading model (${s.model_progress}%)"
+    } else {
+        "Setup Needed"
+    }
+    let st_b = str_bytes(st_txt)
+    SmHost.set_status_text(st_b.items.view_of())
+
+    if ready && !s.was_ready {
+        s.was_ready = true
+        refresh_targets(mut s)
+        let mode_str = if s.tap_active { "active" } else { "listen_only" }
+        log_line("summon_ready mode=$mode_str")
+        if s.show_window && s.onboarding_mode {
+            SmHost.activate_front()
+        }
+    } else if !ready {
+        s.was_ready = false
+    }
+
+    if !s.did_initial_check {
+        s.did_initial_check = true
+        let perms_ok = s.mic_auth && s.ax_ok
+        log_line("status mic_auth=${s.mic_auth} ax=${s.ax_ok} listen=${s.listen_ok} audio=${s.audio_running} tap=${s.tap_running} model=${s.model_status}")
+        if !perms_ok || !s.cfg.did_complete_setup {
+            s.onboarding_mode = true
+            s.show_window = true
+            SmHost.set_dock_visible(1i32)
+            SmHost.activate_front()
+            log_line("onboarding_shown")
+        }
+    }
+}
+
+priv fn fire_snap(mut s: AppState, cand: Candidate, spoken: str, reason: str, midword: bool, elapsed_ms: u64) needs { SmHost, std.sys.Fs } {
+    s.session_snapped = true
+    s.session_active = false
+    s.is_listening = false
+
+    let path_b = str_bytes(cand.path)
+    SmHost.activate_target(cand.kind, cand.pid, cand.win_idx, path_b.items.view_of())
+
+    let title = cand.app_name.clone()
+    let win_title = if cand.kind == KIND_WINDOW && to_lower_ascii(cand.title) != to_lower_ascii(cand.app_name) {
+        cand.title.clone()
+    } else {
+        ""
+    }
+    let clean = spoken.trim()
+    // Clean HUD pill: zero milliseconds in the confirmation banner!
+    let sec = if !win_title.is_empty() { win_title.clone() } else { "" }
+
+    let title_b = str_bytes(title)
+    let sec_b = str_bytes(sec)
+    let icon_b = str_bytes(cand.path)
+    SmHost.hud_snap(title_b.items.view_of(), sec_b.items.view_of(), icon_b.items.view_of(), cand.pid)
+
+    let ts = SmHost.unix_sec()
+    s.now_sec = ts
+    let entry = HistoryEntry {
+        ts_sec: ts
+        app: title.clone()
+        window: win_title
+        spoken: clean.clone()
+        midword
+        elapsed_ms
+    }
+    s.history.push(entry)
+    s.stats = compute_stats(s.history)
+    save_history(s.data_dir, s.history)
+
+    s.last_event = "Summoned $title"
+    s.last_snapped = true
+    log_line("SUMMON app=\"$title\" kind=${cand.kind} midword=$midword elapsed_ms=$elapsed_ms $reason")
+}
+
+priv fn open_window(mut s: AppState, onb: bool, tab: AppTab) needs { SmHost } {
+    sync_perms(mut s)
+    s.onboarding_mode = onb
+    s.active_tab = tab
+    s.show_window = true
+    SmHost.set_dock_visible(1i32)
+    SmHost.activate_front()
+    log_line("window_open onb=$onb")
+}
+
+priv fn drain_host_events(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { SmHost, std.sys.Fs } {
+    let text_buf = Vec.filled<u8>(512u64, 0u8)
+    loop {
+        let ev_kind: i32 = 0i32
+        let ev_gen: u64 = 0u64
+        let ev_arg: i32 = 0i32
+        let tlen = SmHost.poll_event(mut ev_kind, mut ev_gen, mut ev_arg, mut text_buf.items.slice_mut(0u64, text_buf.len()))
+        if ev_kind == EV_NONE { break }
+        let text = buf_to_str(text_buf, tlen)
+
+        if ev_kind == EV_TRIGGER_DOWN {
+            s.session_gen = ev_gen
+            s.session_active = true
+            s.session_snapped = false
+            s.session_start_ms = SmHost.now_ms()
+            s.is_listening = true
+            s.last_event = "Listening..."
+            s.last_snapped = false
+            SmHost.hud_arm_listen()
+            SmHost.asr_begin(ev_gen)
+            refresh_targets(mut s)
+        } else if ev_kind == EV_TRIGGER_CANCEL {
+            s.is_listening = false
+            if ev_gen == s.session_gen && s.session_active {
+                s.session_active = false
+                s.session_snapped = false
+                SmHost.asr_cancel(ev_gen)
+                SmHost.hud_cancel()
+            }
+        } else if ev_kind == EV_TRIGGER_UP {
+            s.is_listening = false
+            if ev_gen == s.session_gen && s.session_active && !s.session_snapped {
+                s.session_active = false
+                SmHost.asr_end_flush(ev_gen)
+            }
+        } else if ev_kind == EV_ASR_PARTIAL {
+            if ev_gen != s.session_gen || !s.session_active || s.session_snapped { continue }
+            let dec = evaluate_incremental(text, s.apps, s.windows)
+            let dec_ms_x10 = ev_arg
+            match move dec {
+                .Snap { cand, reason } => {
+                    SmHost.asr_cancel(ev_gen)
+                    let now = SmHost.now_ms()
+                    let elapsed = if now >= s.session_start_ms { now - s.session_start_ms } else { 0u64 }
+                    fire_snap(mut s, cand, text, "$reason partial=\"$text\" dec_x10=$dec_ms_x10", true, elapsed)
+                }
+                .Candidates { prefix, top } => {
+                    let sec = ""
+                    let lim: u64 = if top.len() < 2u64 { top.len() } else { 2u64 }
+                    for i in 0u64..lim {
+                        if i > 0u64 { sec.push(", ") }
+                        sec.push(top[i].app_name)
+                    }
+                    let p_b = str_bytes(prefix)
+                    let s_b = str_bytes(sec)
+                    SmHost.hud_update_partial(p_b.items.view_of(), s_b.items.view_of())
+                    s.last_event = "Hearing \"$prefix\"..."
+                    s.last_snapped = false
+                }
+                .None => {
+                    let lower = to_lower_ascii(text)
+                    let l_b = str_bytes(lower)
+                    let e_b = str_bytes("")
+                    SmHost.hud_update_partial(l_b.items.view_of(), e_b.items.view_of())
+                    s.last_event = "Hearing \"$lower\"..."
+                    s.last_snapped = false
+                }
+            }
+        } else if ev_kind == EV_ASR_FINAL {
+            if ev_gen != s.session_gen || s.session_snapped { continue }
+            s.is_listening = false
+            let now = SmHost.now_ms()
+            let elapsed = if now >= s.session_start_ms { now - s.session_start_ms } else { 0u64 }
+            match evaluate_final(text, s.apps, s.windows) {
+                .Some(cand) => {
+                    fire_snap(mut s, cand, text, "release_fallback:$text", false, elapsed)
+                }
+                .None => {
+                    let clean = text.trim()
+                    log_line("nomatch text=\"$clean\" ms=$elapsed")
+                    if !clean.is_empty() || elapsed >= 400u64 {
+                        let c_b = str_bytes(clean)
+                        SmHost.hud_no_match(c_b.items.view_of())
+                        s.last_event = if clean.is_empty() { "No speech detected" } else { "No match for \"$clean\"" }
+                        s.last_snapped = false
+                    } else {
+                        SmHost.hud_cancel()
+                    }
+                }
+            }
+        } else if ev_kind == EV_MENU_HISTORY {
+            open_window(mut s, false, .History)
+        } else if ev_kind == EV_MENU_SETTINGS {
+            open_window(mut s, false, .Settings)
+        } else if ev_kind == EV_MENU_PREVIEW {
+            SmHost.hud_preview()
+        } else if ev_kind == EV_MENU_RELOAD {
+            refresh_targets(mut s)
+        } else if ev_kind == EV_MENU_QUIT {
+            cmds.quit()
+        } else if ev_kind == EV_PERM_CHANGED {
+            sync_perms(mut s)
+        } else if ev_kind == EV_ENGINE_READY {
+            s.engine_ready = true
+            s.model_status = MODEL_READY
+            s.model_progress = 100i32
+            sync_perms(mut s)
+        } else if ev_kind == EV_MODEL_STATE {
+            s.model_status = ev_arg
+            s.model_progress = ev_gen.to_i32()
+            s.model_note = text.clone()
+            sync_perms(mut s)
+        } else if ev_kind == EV_KEY_CAPTURED {
+            s.capturing_key = false
+            if ev_arg >= 0i32 {
+                let kind = ev_arg & 0xFFi32
+                let kc = (ev_arg >> 8) & 0xFFFFi32
+                s.cfg.hotkey_kind = kind
+                s.cfg.hotkey_keycode = kc
+                s.cfg.hotkey_mods = ev_gen.to_u32()
+                s.cfg.hotkey_label = text.clone()
+                persist_cfg(s)
+                sync_perms(mut s)
+                log_line("hotkey_captured label=\"$text\"")
+            }
+        } else if ev_kind == EV_TARGETS_CHANGED {
+            refresh_targets(mut s)
+        }
+    }
+}
+
+priv fn run_bench_wav(wav_path: str, expected: str) -> u8 needs { SmHost, std.sys.Stdio } {
+    let samples = Vec.filled<f32>(16000u64 * 12u64, 0.0)
+    let wp_b = str_bytes(wav_path)
+    let count = SmHost.wav_read_16k_mono(wp_b.items.view_of(), mut samples.items.slice_mut(0u64, samples.len()))
+    if count <= 0i32 {
+        std.sys.Stdio.eprintln("error: failed to load 16kHz mono s16le WAV: $wav_path")
+        return 2u8
+    }
+    let total_samples = count.to_u64()
+    let audio_ms = total_samples / 16u64
+
+    let data_dir = get_data_dir()
+    let model_dir = "$data_dir/model"
+    let md_b = str_bytes(model_dir)
+    let rec = SmHost.asr_create(md_b.items.view_of())
+    if rec == 0u64 {
+        std.sys.Stdio.eprintln("error: failed to create sherpa-onnx recognizer at $model_dir")
+        return 1u8
+    }
+    defer SmHost.asr_destroy(rec)
+    let vocab = SmHost.asr_vocab_count(md_b.items.view_of())
+
+    let tsv_buf = Vec.filled<u8>(131072u64, 0u8)
+    let tsv_n = SmHost.scan_targets(mut tsv_buf.items.slice_mut(0u64, tsv_buf.len()))
+    let (apps, wins) = parse_targets_tsv(buf_to_str(tsv_buf, tsv_n))
+
+    let stream = SmHost.asr_stream_new(rec)
+    if stream == 0u64 { return 1u8 }
+    defer SmHost.asr_stream_free(stream)
+
+    let text_buf = Vec.filled<u8>(512u64, 0u8)
+    let chunk_sz: u64 = 640u64
+    let off: u64 = 0u64
+    let last_text: str = ""
+    let snapped_name: str = ""
+    let snapped_at: u64 = 0u64
+    let snapped_reason: str = ""
+
+    stdout_str("BENCH audio_ms=$audio_ms vocab=$vocab apps=${apps.len()}\n")
+
+    while off < total_samples {
+        let end = if off + chunk_sz < total_samples { off + chunk_sz } else { total_samples }
+        let dec_ms: f64 = 0.0
+        let n = SmHost.asr_feed(rec, stream, samples.items.view_of()[off..end], mut text_buf.items.slice_mut(0u64, text_buf.len()), mut dec_ms)
+        let txt = buf_to_str(text_buf, n)
+        if txt != last_text {
+            last_text = txt.clone()
+            let at_ms = end / 16u64
+            match evaluate_incremental(txt, apps, wins) {
+                .Snap { cand, reason } => {
+                    snapped_name = cand.app_name.clone()
+                    snapped_at = at_ms
+                    snapped_reason = reason.clone()
+                    stdout_str("  t=${at_ms}ms text=\"$txt\" -> SNAP($snapped_name,$reason)\n")
+                    break
+                }
+                .Candidates { prefix, top } => {
+                    stdout_str("  t=${at_ms}ms text=\"$txt\" -> cands($prefix:${top.len()})\n")
+                }
+                .None => {
+                    stdout_str("  t=${at_ms}ms text=\"$txt\" -> none\n")
+                }
+            }
+        }
+        off = end
+    }
+
+    if !snapped_name.is_empty() {
+        let ok = expected.is_empty() || to_lower_ascii(snapped_name) == to_lower_ascii(expected)
+        stdout_str("RESULT: SUMMON app=\"$snapped_name\" at=${snapped_at}ms/${audio_ms}ms reason=$snapped_reason pass=$ok\n")
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    let fn_n = SmHost.asr_flush(rec, stream, mut text_buf.items.slice_mut(0u64, text_buf.len()))
+    let final_txt = buf_to_str(text_buf, fn_n)
+    match evaluate_final(final_txt, apps, wins) {
+        .Some(cand) => {
+            let ok = expected.is_empty() || to_lower_ascii(cand.app_name) == to_lower_ascii(expected)
+            stdout_str("RESULT: RELEASE_FALLBACK app=\"${cand.app_name}\" text=\"$final_txt\" pass=$ok\n")
+            if ok { 0u8 } else { 1u8 }
+        }
+        .None => {
+            let ok = expected == "NONE"
+            stdout_str("RESULT: NOMATCH text=\"$final_txt\" pass=$ok\n")
+            if ok { 0u8 } else { 1u8 }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, SmHost } {
+        let args = std.os.args()
+        let wav_path: str = ""
+        let expected: str = ""
+        let i: u64 = 0u64
+        while i < args.len() {
+            if args[i] == "--bench-wav" && i + 1u64 < args.len() {
+                wav_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--expected" && i + 1u64 < args.len() {
+                expected = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--version" {
+                stdout_str("summon 0.2.0\n")
+                return 0u8
+            } else {
+                i += 1u64
+            }
+        }
+
+        if !wav_path.is_empty() {
+            return run_bench_wav(wav_path, expected)
+        }
+
+        if SmHost.init() == 0i32 {
+            return 1u8
+        }
+        defer SmHost.shutdown()
+
+        let data_dir = get_data_dir()
+        let cfg = load_config(data_dir)
+        cfg.launch_at_login = SmHost.get_launch_at_login() != 0i32
+        let history = load_history(data_dir)
+        let stats = compute_stats(history)
+
+        let wake_fd = SmHost.wake_fd()
+        let state = AppState {
+            data_dir
+            cfg
+            history
+            stats
+            now_sec: SmHost.unix_sec()
+        }
+        apply_config_to_host(state.cfg)
+        refresh_targets(mut state)
+        sync_perms(mut state)
+
+        let runner = ui.app.Runner.open<WinId, Msg>()
+        defer runner.close()
+        runner.set_quit_policy(.Explicit)
+
+        loop {
+            let keep = runner.next(
+                mut state,
+                { s, mut sh =>
+                    sh.window_with(
+                        WinId.Main,
+                        "Summon",
+                        ui.app.WindowSpec {
+                            kind: .Standard {
+                                initial_size: ui.Size.new(760.0, 580.0)
+                                min: .Some(ui.Size.new(720.0, 540.0))
+                                close: .Ask
+                                visible: s.show_window
+                            }
+                            theme: .Dark
+                        }
+                    )
+                    sh.on_close(Msg.CloseWindow)
+                    if wake_fd >= 0i32 {
+                        sh.fd(wake_fd, Msg.HostWake)
+                    }
+                    let poll_ns: i64 = if !s.was_ready || s.show_window || s.model_status == MODEL_DOWNLOADING {
+                        500_000_000i64
+                    } else {
+                        5_000_000_000i64
+                    }
+                    sh.every("perm", std.time.Duration { ns: poll_ns }, Msg.PermTick)
+                },
+                { _wid, s, mut v =>
+                    draw_app(s, mut v)
+                },
+                { mut s, move msg, mut cmds =>
+                    match move msg {
+                        .HostWake => { drain_host_events(mut s, mut cmds) }
+                        .PermTick => { sync_perms(mut s) }
+                        .CloseWindow => {
+                            if s.capturing_key {
+                                s.capturing_key = false
+                                SmHost.cancel_key_capture()
+                            }
+                            s.show_window = false
+                            SmHost.set_dock_visible(0i32)
+                            log_line("window_closed")
+                        }
+                        .SwitchHistory => {
+                            s.active_tab = .History
+                            s.now_sec = SmHost.unix_sec()
+                        }
+                        .SwitchSettings => {
+                            s.active_tab = .Settings
+                        }
+                        .OpenSetup => {
+                            s.onboarding_mode = true
+                        }
+                        .FinishSetup => {
+                            s.cfg.did_complete_setup = true
+                            persist_cfg(s)
+                            s.onboarding_mode = false
+                            if s.mic_auth && s.ax_ok && s.model_status == MODEL_READY {
+                                s.show_window = false
+                                SmHost.set_dock_visible(0i32)
+                            } else {
+                                s.active_tab = .History
+                            }
+                            sync_perms(mut s)
+                        }
+                        .AllowMic => { SmHost.request_mic() }
+                        .AllowAx => { SmHost.request_ax() }
+                        .RevealApp => { SmHost.reveal_app() }
+                        .RetryModel => { SmHost.start_model_download() }
+                        .PreviewHud => { SmHost.hud_preview() }
+                        .ClearHistory => {
+                            s.history = []
+                            s.stats = compute_stats(s.history)
+                            clear_history_file(s.data_dir)
+                        }
+                        .SetModeHold => {
+                            s.cfg.hotkey_mode = MODE_HOLD
+                            persist_cfg(s)
+                            sync_perms(mut s)
+                        }
+                        .SetModeDoubleTap => {
+                            s.cfg.hotkey_mode = MODE_DOUBLE_TAP
+                            persist_cfg(s)
+                            sync_perms(mut s)
+                        }
+                        .SetHotkeyKind { kind } => {
+                            if s.capturing_key {
+                                s.capturing_key = false
+                                SmHost.cancel_key_capture()
+                            }
+                            s.cfg.hotkey_kind = kind
+                            s.cfg.hotkey_keycode = -1i32
+                            s.cfg.hotkey_mods = 0u32
+                            s.cfg.hotkey_label = ""
+                            persist_cfg(s)
+                            sync_perms(mut s)
+                        }
+                        .ToggleCapture => {
+                            if s.capturing_key {
+                                s.capturing_key = false
+                                SmHost.cancel_key_capture()
+                            } else {
+                                s.capturing_key = true
+                                SmHost.begin_key_capture()
+                            }
+                        }
+                        .SetHudPos { pos } => {
+                            s.cfg.hud_pos = pos
+                            persist_cfg(s)
+                            SmHost.hud_preview()
+                        }
+                        .SetRim { mat } => {
+                            s.cfg.rim_mat = mat
+                            persist_cfg(s)
+                            SmHost.hud_preview()
+                        }
+                        .SetCustomColor { ix } => {
+                            let (cr, cg, cb) = swatch_rgb(ix)
+                            s.cfg.rim_mat = RIM_CUSTOM
+                            s.cfg.custom_r = cr
+                            s.cfg.custom_g = cg
+                            s.cfg.custom_b = cb
+                            persist_cfg(s)
+                            SmHost.hud_preview()
+                        }
+                        .SetGlow { ix } => {
+                            s.cfg.glow_gain = glow_value(ix)
+                            persist_cfg(s)
+                            SmHost.hud_preview()
+                        }
+                        .ToggleLaunchAtLogin => {
+                            let next = !s.cfg.launch_at_login
+                            s.cfg.launch_at_login = next
+                            SmHost.set_launch_at_login(if next { 1i32 } else { 0i32 })
+                            save_config(s.data_dir, s.cfg)
+                        }
+                    }
+                }
+            )
+            if !state.dock_synced {
+                state.dock_synced = true
+                SmHost.set_dock_visible(if state.show_window { 1i32 } else { 0i32 })
+            }
+            if !keep { break }
+        }
+        0u8
+    }
+}

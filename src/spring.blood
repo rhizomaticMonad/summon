@@ -1,0 +1,145 @@
+namespace summon
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+// Semi-implicit Euler critically-damped harmonic spring step (zero overshoot, zero allocation)
+priv fn step_spring_pair(val: f32, vel: f32, target: f32, omega: f32, dt: f32) -> (f32, f32) {
+    let disp = val - target
+    let accel = -(omega * omega) * disp - (2.0 * omega) * vel
+    let next_vel = vel + accel * dt
+    let next_val = val + next_val_clamped(next_vel, dt)
+    (next_val, next_vel)
+}
+
+priv fn next_val_clamped(v: f32, dt: f32) -> f32 {
+    v * dt
+}
+
+priv fn exp_approach(cur: f32, target: f32, rate: f32, dt: f32) -> f32 {
+    let alpha = clamp_f32(rate * dt, 0.0, 1.0)
+    cur + (target - cur) * alpha
+}
+
+// 240Hz substepped HUD spring simulation called from macOS 120Hz CADisplayLink.
+// Matches Blood Hex's exact decoupled physics -> GPU frame contract.
+@export("sm_hud_spring_step")
+pub fn sm_hud_spring_step(mut s: HudSpring, dt: f32) {
+    let clamped_dt = clamp_f32(dt, 0.001, 0.05)
+    let sub_dt: f32 = 1.0 / 240.0
+    let rem = clamped_dt
+
+    while rem > 0.0 {
+        let h = if rem > sub_dt { sub_dt } else { rem }
+        rem = rem - h
+
+        // Width spring: crisp open (omega=24), calm settle (omega=20)
+        let w_omega: f32 = if s.target_w > s.pill_w { 24.0 } else { 20.0 }
+        let (nw, nwv) = step_spring_pair(s.pill_w, s.pill_w_vel, s.target_w, w_omega, h)
+        s.pill_w = clamp_f32(nw, 38.0, 520.0)
+        s.pill_w_vel = nwv
+
+        // Reveal (alpha) spring: ultra-snappy pop-in (omega=30), silky fade-out (omega=18)
+        let r_omega: f32 = if s.target_reveal > s.reveal { 30.0 } else { 18.0 }
+        let (nr, nrv) = step_spring_pair(s.reveal, s.reveal_vel, s.target_reveal, r_omega, h)
+        s.reveal = clamp_f32(nr, 0.0, 1.0)
+        s.reveal_vel = nrv
+
+        // Slide-y glide from top-center (-6pt -> 0pt)
+        let (ny, nyv) = step_spring_pair(s.slide_y, s.slide_y_vel, s.target_slide_y, 24.0, h)
+        s.slide_y = clamp_f32(ny, -14.0, 14.0)
+        s.slide_y_vel = nyv
+
+        // Voice envelope (fast attack, smooth release)
+        let v_rate: f32 = if s.target_level > s.voice { 28.0 } else { 10.0 }
+        s.voice = exp_approach(s.voice, s.target_level, v_rate, h)
+        let p_tgt = clamp_f32(s.target_level * 1.18, 0.0, 1.0)
+        let p_rate: f32 = if p_tgt > s.pulse { 32.0 } else { 7.5 }
+        s.pulse = exp_approach(s.pulse, p_tgt, p_rate, h)
+        s.target_level = s.target_level * 0.96
+
+        // Comet orbit phase
+        s.phase = s.phase + h * (2.6 + 5.2 * s.voice)
+
+        // Dock morph blends comet orb (0) -> right/left rim bloom (1)
+        let dock_tgt: f32 = if s.pill_w > 54.0 { 1.0 } else { 0.0 }
+        s.dock_t = exp_approach(s.dock_t, dock_tgt, 14.0, h)
+
+        // Rim color crossfades
+        s.sanguine_w = exp_approach(s.sanguine_w, s.target_sanguine, 14.0, h)
+        s.sent_w = exp_approach(s.sent_w, s.target_sent, 12.0, h)
+        s.sent_voice = exp_approach(s.sent_voice, 0.0, 3.2, h)
+        s.amber_w = exp_approach(s.amber_w, s.target_amber, 14.0, h)
+    }
+
+    let w_done = abs_f32(s.pill_w - s.target_w) < 0.25 && abs_f32(s.pill_w_vel) < 0.5
+    let r_done = abs_f32(s.reveal - s.target_reveal) < 0.004 && abs_f32(s.reveal_vel) < 0.05
+    let y_done = abs_f32(s.slide_y - s.target_slide_y) < 0.1 && abs_f32(s.slide_y_vel) < 0.2
+    let fx_done = abs_f32(s.sanguine_w - s.target_sanguine) < 0.01
+        && abs_f32(s.sent_w - s.target_sent) < 0.01
+        && abs_f32(s.amber_w - s.target_amber) < 0.01
+
+    if s.target_reveal <= 0.001 && r_done && w_done && y_done && fx_done {
+        s.active = 0i32
+    } else {
+        s.active = 1i32
+    }
+}
+
+test "spring converges smoothly without overshoot or teleport" {
+    let s = HudSpring {
+        pill_w: 38.0
+        pill_w_vel: 0.0
+        target_w: 220.0
+        reveal: 0.0
+        reveal_vel: 0.0
+        target_reveal: 1.0
+        slide_y: -6.0
+        slide_y_vel: 0.0
+        target_slide_y: 0.0
+        dock_t: 0.0
+        voice: 0.14
+        pulse: 0.12
+        target_level: 0.5
+        phase: 0.0
+        sanguine_w: 1.0
+        target_sanguine: 1.0
+        sent_w: 0.0
+        target_sent: 0.0
+        sent_voice: 0.0
+        amber_w: 0.0
+        target_amber: 0.0
+        rim_mat: 49i32
+        active: 1i32
+        pad0: 0i32
+    }
+
+    // First 120Hz frame must move smoothly, never teleport to target width
+    sm_hud_spring_step(mut s, 1.0 / 120.0)
+    assert s.pill_w > 38.0
+    assert s.pill_w < 90.0
+    assert s.reveal > 0.0
+    assert s.active == 1i32
+
+    // After ~0.6s, pill_w and reveal settle cleanly onto their targets
+    for _i in 0..72 {
+        sm_hud_spring_step(mut s, 1.0 / 120.0)
+    }
+    assert abs_f32(s.pill_w - 220.0) < 2.0
+    assert abs_f32(s.reveal - 1.0) < 0.02
+    assert s.dock_t > 0.9
+
+    // Fade back out settles to active = 0
+    s.target_reveal = 0.0
+    s.target_slide_y = -5.0
+    for _j in 0..120 {
+        sm_hud_spring_step(mut s, 1.0 / 120.0)
+    }
+    assert s.reveal < 0.01
+    assert s.active == 0i32
+}
