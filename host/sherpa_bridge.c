@@ -2,13 +2,109 @@
 #include "c-api.h"
 
 #include <ctype.h>
-#include <dlfcn.h>
-#include <mach-o/dyld.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+
+#if defined(_WIN32)
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
+  typedef HMODULE SmDlHandle;
+  typedef INIT_ONCE SmOnce;
+  #define SM_ONCE_INIT INIT_ONCE_STATIC_INIT
+  static BOOL CALLBACK sm_once_tramp(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+      (void)once; (void)ctx;
+      ((void (*)(void))param)();
+      return TRUE;
+  }
+  static void sm_call_once(SmOnce *once, void (*fn)(void)) {
+      InitOnceExecuteOnce(once, sm_once_tramp, (PVOID)fn, NULL);
+  }
+  static SmDlHandle sm_dl_open_utf8(const char *path) {
+      wchar_t wp[2048];
+      int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, 2048);
+      if (n <= 0) return NULL;
+      return LoadLibraryExW(wp, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+  }
+  static void *sm_dl_sym(SmDlHandle h, const char *sym) {
+      return (void *)GetProcAddress(h, sym);
+  }
+  static int sm_exe_dir(char *buf, size_t cap) {
+      wchar_t wp[2048];
+      DWORD len = GetModuleFileNameW(NULL, wp, 2048);
+      if (len == 0 || len >= 2048) return 0;
+      int n = WideCharToMultiByte(CP_UTF8, 0, wp, (int)len, buf, (int)(cap - 1), NULL, NULL);
+      if (n <= 0) return 0;
+      buf[n] = '\0';
+      char *s1 = strrchr(buf, '\\');
+      char *s2 = strrchr(buf, '/');
+      char *slash = s1 > s2 ? s1 : s2;
+      if (!slash) return 0;
+      *slash = '\0';
+      return 1;
+  }
+  static FILE *sm_fopen_utf8(const char *path, const char *mode) {
+      wchar_t wp[2048], wm[16];
+      if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, 2048) <= 0) return NULL;
+      if (MultiByteToWideChar(CP_UTF8, 0, mode, -1, wm, 16) <= 0) return NULL;
+      return _wfopen(wp, wm);
+  }
+  static uint64_t now_ns(void) {
+      static LARGE_INTEGER freq = {0};
+      if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+      LARGE_INTEGER c;
+      QueryPerformanceCounter(&c);
+      return (uint64_t)((double)c.QuadPart * 1000000000.0 / (double)freq.QuadPart);
+  }
+#else
+  #include <dlfcn.h>
+  #include <pthread.h>
+  #include <time.h>
+  #include <unistd.h>
+  #if defined(__APPLE__)
+    #include <mach-o/dyld.h>
+  #endif
+  typedef void *SmDlHandle;
+  typedef pthread_once_t SmOnce;
+  #define SM_ONCE_INIT PTHREAD_ONCE_INIT
+  static void sm_call_once(SmOnce *once, void (*fn)(void)) {
+      pthread_once(once, fn);
+  }
+  static SmDlHandle sm_dl_open_utf8(const char *path) {
+      return dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+  }
+  static void *sm_dl_sym(SmDlHandle h, const char *sym) {
+      return dlsym(h, sym);
+  }
+  static int sm_exe_dir(char *buf, size_t cap) {
+  #if defined(__APPLE__)
+      uint32_t bsz = (uint32_t)cap;
+      if (_NSGetExecutablePath(buf, &bsz) != 0) return 0;
+  #else
+      ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
+      if (n <= 0) return 0;
+      buf[n] = '\0';
+  #endif
+      char *slash = strrchr(buf, '/');
+      if (!slash) return 0;
+      *slash = '\0';
+      return 1;
+  }
+  static FILE *sm_fopen_utf8(const char *path, const char *mode) {
+      return fopen(path, mode);
+  }
+  static uint64_t now_ns(void) {
+      struct timespec ts;
+  #if defined(__APPLE__)
+      clock_gettime(CLOCK_UPTIME_RAW, &ts);
+  #else
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+  #endif
+      return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+  }
+#endif
 
 typedef struct SherpaApi {
     const SherpaOnnxOnlineRecognizer *(*create_rec)(const SherpaOnnxOnlineRecognizerConfig *);
@@ -23,39 +119,80 @@ typedef struct SherpaApi {
     void (*destroy_result)(const SherpaOnnxOnlineRecognizerResult *);
 } SherpaApi;
 
-static pthread_once_t g_sherpa_once = PTHREAD_ONCE_INIT;
-static void *g_sherpa_dl = NULL;
+static SmOnce g_sherpa_once = SM_ONCE_INIT;
+static SmDlHandle g_sherpa_dl = NULL;
 static SherpaApi g_api;
 static int g_api_ok = 0;
 
 static void load_sherpa_once(void) {
-    char bundled[2048];
-    bundled[0] = '\0';
-    uint32_t bsz = sizeof(bundled);
-    if (_NSGetExecutablePath(bundled, &bsz) == 0) {
-        char *slash = strrchr(bundled, '/');
-        if (slash) {
-            *slash = '\0';
-            char cand[2200];
-            snprintf(cand, sizeof(cand), "%s/../Frameworks/libsherpa-onnx-c-api.dylib", bundled);
-            g_sherpa_dl = dlopen(cand, RTLD_LAZY | RTLD_LOCAL);
-        }
+    char exe_dir[2048];
+    exe_dir[0] = '\0';
+    int has_dir = sm_exe_dir(exe_dir, sizeof(exe_dir));
+
+#if defined(__APPLE__)
+    if (has_dir) {
+        char cand[2200];
+        snprintf(cand, sizeof(cand), "%s/../Frameworks/libsherpa-onnx-c-api.dylib", exe_dir);
+        g_sherpa_dl = sm_dl_open_utf8(cand);
     }
     if (!g_sherpa_dl) {
         const char *home = getenv("HOME");
         if (home && home[0] != '\0') {
             char cand[2200];
             snprintf(cand, sizeof(cand), "%s/.local/share/summon/sherpa-onnx/lib/libsherpa-onnx-c-api.dylib", home);
-            g_sherpa_dl = dlopen(cand, RTLD_LAZY | RTLD_LOCAL);
+            g_sherpa_dl = sm_dl_open_utf8(cand);
         }
     }
     if (!g_sherpa_dl) {
-        g_sherpa_dl = dlopen("vendor/lib/libsherpa-onnx-c-api.dylib", RTLD_LAZY | RTLD_LOCAL);
+        g_sherpa_dl = sm_dl_open_utf8("vendor/lib/libsherpa-onnx-c-api.dylib");
     }
+#elif defined(_WIN32)
+    if (has_dir) {
+        char cand[2200];
+        snprintf(cand, sizeof(cand), "%s/sherpa-onnx-c-api.dll", exe_dir);
+        g_sherpa_dl = sm_dl_open_utf8(cand);
+    }
+    if (!g_sherpa_dl) {
+        const char *local = getenv("LOCALAPPDATA");
+        if (local && local[0] != '\0') {
+            char cand[2200];
+            snprintf(cand, sizeof(cand), "%s/Summon/sherpa-onnx/lib/sherpa-onnx-c-api.dll", local);
+            g_sherpa_dl = sm_dl_open_utf8(cand);
+        }
+    }
+    if (!g_sherpa_dl) {
+        g_sherpa_dl = sm_dl_open_utf8("vendor/lib/sherpa-onnx-c-api.dll");
+    }
+#else
+    if (has_dir) {
+        char cand[2200];
+        snprintf(cand, sizeof(cand), "%s/../lib/libsherpa-onnx-c-api.so", exe_dir);
+        g_sherpa_dl = sm_dl_open_utf8(cand);
+        if (!g_sherpa_dl) {
+            snprintf(cand, sizeof(cand), "%s/libsherpa-onnx-c-api.so", exe_dir);
+            g_sherpa_dl = sm_dl_open_utf8(cand);
+        }
+    }
+    if (!g_sherpa_dl) {
+        const char *xdg = getenv("XDG_DATA_HOME");
+        const char *home = getenv("HOME");
+        char cand[2200];
+        if (xdg && xdg[0] != '\0') {
+            snprintf(cand, sizeof(cand), "%s/summon/sherpa-onnx/lib/libsherpa-onnx-c-api.so", xdg);
+            g_sherpa_dl = sm_dl_open_utf8(cand);
+        } else if (home && home[0] != '\0') {
+            snprintf(cand, sizeof(cand), "%s/.local/share/summon/sherpa-onnx/lib/libsherpa-onnx-c-api.so", home);
+            g_sherpa_dl = sm_dl_open_utf8(cand);
+        }
+    }
+    if (!g_sherpa_dl) {
+        g_sherpa_dl = sm_dl_open_utf8("libsherpa-onnx-c-api.so");
+    }
+#endif
     if (!g_sherpa_dl) return;
 
 #define LOAD(field, sym) \
-    g_api.field = dlsym(g_sherpa_dl, sym); \
+    g_api.field = sm_dl_sym(g_sherpa_dl, sym); \
     if (!g_api.field) return;
 
     LOAD(create_rec, "SherpaOnnxCreateOnlineRecognizer");
@@ -73,14 +210,8 @@ static void load_sherpa_once(void) {
 }
 
 static int ensure_sherpa(void) {
-    pthread_once(&g_sherpa_once, load_sherpa_once);
+    sm_call_once(&g_sherpa_once, load_sherpa_once);
     return g_api_ok;
-}
-
-static uint64_t now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_UPTIME_RAW, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
 static size_t utf8_safe_prefix(const char *src, size_t len, size_t cap) {
@@ -103,7 +234,7 @@ static size_t trim_copy_utf8(const char *src, uint8_t *dst, size_t cap) {
 }
 
 static int file_exists(const char *path) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = sm_fopen_utf8(path, "rb");
     if (!f) return 0;
     fclose(f);
     return 1;
@@ -116,7 +247,7 @@ int32_t sm_asr_vocab_count(const uint8_t *model_dir, size_t len) {
     path[len] = '\0';
     strncat(path, "/tokens.txt", sizeof(path) - len - 1);
 
-    FILE *f = fopen(path, "rb");
+    FILE *f = sm_fopen_utf8(path, "rb");
     if (!f) return 0;
     int32_t count = 0;
     char line[512];
@@ -223,7 +354,6 @@ int32_t sm_asr_flush(uint64_t rec_u, uint64_t stream_u, uint8_t *text_out, size_
     const SherpaOnnxOnlineRecognizer *rec = (const SherpaOnnxOnlineRecognizer *)(uintptr_t)rec_u;
     const SherpaOnnxOnlineStream *stream = (const SherpaOnnxOnlineStream *)(uintptr_t)stream_u;
 
-    // 400ms trailing silence so short 1-syllable words flush reliably on release.
     float zeros[6400];
     memset(zeros, 0, sizeof(zeros));
     g_api.accept_wave(stream, 16000, zeros, 6400);
@@ -254,7 +384,7 @@ int32_t sm_wav_read_16k_mono(const uint8_t *path_b, size_t path_len, float *out,
     memcpy(path, path_b, path_len);
     path[path_len] = '\0';
 
-    FILE *f = fopen(path, "rb");
+    FILE *f = sm_fopen_utf8(path, "rb");
     if (!f) return -1;
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);

@@ -5,7 +5,12 @@
 #import <Cocoa/Cocoa.h>
 #import <AVFoundation/AVFoundation.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <Carbon/Carbon.h>
+#import <CoreAudio/CoreAudio.h>
+#import <IOKit/IOKitLib.h>
+#import <IOKit/IOMessage.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CADisplayLink.h>
@@ -38,8 +43,20 @@ static NSString *const kModelArchiveSHA256 = @"7bd33a914e93370a1ba9c2066d9e841bd
 static const long long kLogRotateBytes = 1024 * 1024;
 
 // -----------------------------------------------------------------------------
-// Dynamic paths ($HOME/.local/share/summon)
+// Capabilities, dynamic paths, clocks, calendar, logging, append
 // -----------------------------------------------------------------------------
+uint64_t sm_host_capabilities(void) {
+    return SM_CAP_MODIFIER_ONLY_HOTKEY |
+           SM_CAP_WINDOW_ENUM |
+           SM_CAP_WINDOW_RAISE |
+           SM_CAP_FOCUS_TRACK |
+           SM_CAP_IDLE_TRACK |
+           SM_CAP_DOCK_TOGGLE |
+           SM_CAP_CUSTOM_HUD |
+           SM_CAP_WAKE_FD |
+           SM_CAP_AUTOSTART;
+}
+
 static NSString *sm_data_dir_ns(void) {
     static NSString *dir = nil;
     static dispatch_once_t onceToken;
@@ -85,8 +102,56 @@ uint64_t sm_host_now_ms(void) {
     return sm_uptime_ms();
 }
 
+uint64_t sm_host_continuous_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
 uint64_t sm_host_unix_sec(void) {
     return (uint64_t)time(NULL);
+}
+
+void sm_host_local_day(uint64_t unix_sec, int32_t day_delta,
+                       uint32_t *ymd_out, uint64_t *start_sec_out, uint64_t *end_sec_out) {
+    time_t t = (time_t)unix_sec;
+    struct tm lt;
+    localtime_r(&t, &lt);
+    lt.tm_hour = 0;
+    lt.tm_min = 0;
+    lt.tm_sec = 0;
+    lt.tm_isdst = -1;
+    lt.tm_mday += day_delta;
+    time_t start_t = mktime(&lt);
+    struct tm s_tm;
+    localtime_r(&start_t, &s_tm);
+    uint32_t ymd = (uint32_t)((s_tm.tm_year + 1900) * 10000 + (s_tm.tm_mon + 1) * 100 + s_tm.tm_mday);
+
+    struct tm next_tm = s_tm;
+    next_tm.tm_hour = 0;
+    next_tm.tm_min = 0;
+    next_tm.tm_sec = 0;
+    next_tm.tm_isdst = -1;
+    next_tm.tm_mday += 1;
+    time_t end_t = mktime(&next_tm);
+
+    if (ymd_out) *ymd_out = ymd;
+    if (start_sec_out) *start_sec_out = start_t > 0 ? (uint64_t)start_t : 0;
+    if (end_sec_out) *end_sec_out = end_t > 0 ? (uint64_t)end_t : 0;
+}
+
+int32_t sm_host_append_line(const uint8_t *path_b, size_t plen, const uint8_t *line_b, size_t llen) {
+    if (!path_b || plen == 0 || plen > 2000 || !line_b) return -1;
+    char path[2048];
+    memcpy(path, path_b, plen);
+    path[plen] = '\0';
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return -1;
+    ssize_t ok = 0;
+    if (llen > 0) ok = write(fd, line_b, llen);
+    ssize_t nl = write(fd, "\n", 1);
+    close(fd);
+    return (ok >= 0 && nl == 1) ? 0 : -1;
 }
 
 static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -157,7 +222,7 @@ typedef struct SmEvent {
     char text[512];
 } SmEvent;
 
-#define SM_EV_CAP 128
+#define SM_EV_CAP 192
 
 static pthread_mutex_t g_ev_mu = PTHREAD_MUTEX_INITIALIZER;
 static SmEvent g_ev_q[SM_EV_CAP];
@@ -242,11 +307,19 @@ int32_t sm_host_poll_event(int32_t *ev_kind, uint64_t *ev_gen, int32_t *ev_arg,
     return 0;
 }
 
+static NSString *sanitize_tsv(NSString *s) {
+    if (!s || s.length == 0) return @"";
+    NSString *out = [s stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
+    out = [out stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    out = [out stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
+    return out;
+}
+
 // -----------------------------------------------------------------------------
-// Liquid Glass Metal Rim Shader (Blood Hex presets + Custom RGB + Glow Gain)
-// Adapted from Hex (hex_hud.metal) — https://github.com/anomalyco/hex
+// Liquid Glass Metal Rim Shader (Hex presets + Solar/Aurora/Cobalt + Custom RGB)
+// Adapted from Hex (hex_hud.metal) - https://github.com/anomalyco/hex
 // Copyright (c) 2026 Christopher Langton, licensed under the MIT License.
-// Summon adds SM_RIM_CUSTOM (51) RGB tinting and glow_gain intensity scaling.
+// Summon adds Solar (52), Aurora (53), Cobalt (54), Custom (51), and glow_gain.
 // -----------------------------------------------------------------------------
 typedef struct SmRimUniforms {
     float canvas_w, canvas_h, cx, cy;
@@ -316,6 +389,25 @@ static NSString *const kHexRimMetalSource = @
 "        float3 highlight = mix(custom_rgb, float3(1.0f, 0.98f, 0.96f), 0.55f);\n"
 "        float gleam = bell((depth - .72f) / .39f) * focus * (.24f + .56f * pulse);\n"
 "        return power * mix(body, highlight, gleam);\n"
+"    }\n"
+"    if (mat == 52) {\n"
+"        float3 deep = float3(.68f, .18f, .01f);\n"
+"        float3 body = mix(deep, float3(1.00f, .58f, .08f), 0.54f + 0.46f * bell((depth - 1.25f) / 1.52f));\n"
+"        float gleam = bell((depth - .72f) / .39f) * focus * (.24f + .56f * pulse);\n"
+"        return power * mix(body, float3(1.00f, .92f, .62f), gleam);\n"
+"    }\n"
+"    if (mat == 53) {\n"
+"        float sway = smoothstep(-.55f, .55f, q.y - .25f * (depth - 1.0f));\n"
+"        float3 dual = mix(float3(.10f, .92f, .62f), float3(.16f, .82f, 1.00f), sway);\n"
+"        float3 body = mix(float3(.02f, .42f, .34f), dual, 0.55f + 0.45f * bell((depth - 1.25f) / 1.52f));\n"
+"        float gleam = bell((depth - .72f) / .39f) * focus * (.22f + .54f * pulse);\n"
+"        return power * mix(body, float3(.74f, 1.00f, .94f), gleam);\n"
+"    }\n"
+"    if (mat == 54) {\n"
+"        float3 deep = float3(.04f, .14f, .68f);\n"
+"        float3 body = mix(deep, float3(.18f, .54f, 1.00f), 0.54f + 0.46f * bell((depth - 1.25f) / 1.52f));\n"
+"        float gleam = bell((depth - .72f) / .39f) * focus * (.23f + .55f * pulse);\n"
+"        return power * mix(body, float3(.76f, .92f, 1.00f), gleam);\n"
 "    }\n"
 "    float skin = lip * (.32f + .68f * energy);\n"
 "    float3 wine = float3(.63, .003, .027);\n"
@@ -436,16 +528,25 @@ static NSString *const kHexRimMetalSource = @
 "    float3 ice = is_warm ? float3(0.42, 0.90, 0.94) : (is_cool ? float3(0.54, 0.82, 1.00) : float3(0.78, 0.90, 1.00));\n"
 "    float3 emission = pearl * hot + ice * cool;\n"
 "    if (mat >= 46) {\n"
-"        if (mat == 49 || mat == 50 || mat == 51) {\n"
-"            float bounce = bell((depth / z - 1.62f) / (mat == 49 || mat == 51 ? 3.65f : 2.75f));\n"
+"        if (mat >= 49) {\n"
+"            float b_w = (mat == 50) ? 2.75f : ((mat == 53 || mat == 54) ? 3.50f : 3.65f);\n"
+"            float bounce = bell((depth / z - 1.62f) / b_w);\n"
 "            hot += bounce * dock * cap_tail * cap_tail * (.048f + .22f * energy + .12f * syl);\n"
 "        }\n"
 "        emission = rim_spectrum(mat, depth / z, q, energy, syl, dock, cap_tail, lip, hot, cool, pearl, ice, custom_rgb);\n"
 "    }\n"
-"    float3 glint = (mat == 51) ? mix(custom_rgb, float3(1.0f), 0.35f) : (mat >= 48 ? float3(1, .19, .23) : float3(.97, .98, 1));\n"
+"    float3 glint = (mat == 51) ? mix(custom_rgb, float3(1.0f), 0.35f)\n"
+"                 : (mat == 52) ? float3(1.00f, .74f, .28f)\n"
+"                 : (mat == 53) ? float3(.42f, .96f, .86f)\n"
+"                 : (mat == 54) ? float3(.46f, .76f, 1.00f)\n"
+"                 : (mat >= 48 ? float3(1, .19, .23) : float3(.97, .98, 1));\n"
 "    if (mat >= 48) {\n"
 "        spec += lip * (.065f + .095f * orb_fade);\n"
-"        float3 tail_c = (mat == 51) ? (custom_rgb * 0.14f) : float3(.10, .045, .023);\n"
+"        float3 tail_c = (mat == 51) ? (custom_rgb * 0.14f)\n"
+"                      : (mat == 52) ? float3(.12f, .06f, .01f)\n"
+"                      : (mat == 53) ? float3(.02f, .11f, .08f)\n"
+"                      : (mat == 54) ? float3(.02f, .06f, .14f)\n"
+"                      : float3(.10, .045, .023);\n"
 "        emission += tail_c * wrap_hot * band * energy * (1.f - dock);\n"
 "    }\n"
 "    float3 rgb = glint * spec + emission;\n"
@@ -659,6 +760,7 @@ static NSString *const kHexRimMetalSource = @
 - (void)showNoMatchHeard:(NSString *)heard;
 - (void)cancelHide;
 - (void)runPreview;
+- (void)stopDisplayLoop;
 @end
 
 static SMHudController *g_hud = nil;
@@ -706,7 +808,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
     _customG = 0.86f;
     _customB = 0.62f;
     _glowGain = 1.0f;
-    _hudPos = 0;
+    _hudPos = SM_HUD_POS_TOP;
     init_spring_state(&_spring, _rimMat);
     atomic_store(&g_hud_level, 0.0f);
 
@@ -794,6 +896,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 }
 
 - (void)repositionForPointer {
+    if (_hudPos == SM_HUD_POS_NONE) return;
     NSPoint mouse = [NSEvent mouseLocation];
     NSScreen *screen = nil;
     for (NSScreen *s in NSScreen.screens) {
@@ -804,7 +907,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
     NSRect frame = screen.frame;
     NSRect vis = screen.visibleFrame;
     CGFloat x = round(frame.origin.x + frame.size.width * 0.5 - kCanvasW * 0.5);
-    CGFloat y = (_hudPos == 1)
+    CGFloat y = (_hudPos == SM_HUD_POS_BOTTOM)
         ? round(NSMinY(vis) + 12.0)
         : round(NSMaxY(vis) - kCanvasH - 4.0);
     [_panel setFrameOrigin:NSMakePoint(x, y)];
@@ -812,6 +915,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 
 - (void)prewarm {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_hudPos == SM_HUD_POS_NONE) return;
         [self repositionForPointer];
         self->_panel.alphaValue = 0.0;
         [self->_panel orderFrontRegardless];
@@ -832,6 +936,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 }
 
 - (void)startDisplayLoop {
+    if (_hudPos == SM_HUD_POS_NONE) return;
     _lastTime = CACurrentMediaTime();
     if (!_visible) {
         _visible = YES;
@@ -883,6 +988,10 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 }
 
 - (void)stepAndRenderWithDt:(float)dt {
+    if (_hudPos == SM_HUD_POS_NONE) {
+        [self stopDisplayLoop];
+        return;
+    }
     _spring.target_level = atomic_load(&g_hud_level);
     _spring.rim_mat = _rimMat;
     sm_hud_spring_step(&_spring, dt);
@@ -890,7 +999,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
     CGFloat pillW = (CGFloat)(_spring.pill_w < (float)kOrbW ? (float)kOrbW : _spring.pill_w);
     CGFloat alpha = (CGFloat)(_spring.reveal < 0.0f ? 0.0f : (_spring.reveal > 1.0f ? 1.0f : _spring.reveal));
     CGFloat cx = kCanvasW * 0.5;
-    CGFloat cy = (_hudPos == 1)
+    CGFloat cy = (_hudPos == SM_HUD_POS_BOTTOM)
         ? ((kCanvasH - kRestCY) - (CGFloat)_spring.slide_y)
         : (kRestCY + (CGFloat)_spring.slide_y);
     CGFloat appKitY = kCanvasH - cy - kPillH * 0.5;
@@ -970,9 +1079,10 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
     dispatch_async(dispatch_get_main_queue(), ^{
         self->_listening = YES;
         self->_animGen++;
+        if (self->_hudPos == SM_HUD_POS_NONE) return;
         uint64_t gen = self->_animGen;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (self->_animGen != gen) return;
+            if (self->_animGen != gen || self->_hudPos == SM_HUD_POS_NONE) return;
             self->_hasIcon = NO;
             self->_iconView.hidden = YES;
             self->_textLabel.stringValue = @"";
@@ -1005,6 +1115,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 - (void)updatePrimary:(NSString *)primary secondary:(NSString *)secondary {
     dispatch_async(dispatch_get_main_queue(), ^{
         self->_animGen++;
+        if (self->_hudPos == SM_HUD_POS_NONE) return;
         self->_hasIcon = NO;
         self->_iconView.hidden = YES;
         self->_spring.target_reveal = 1.0f;
@@ -1043,6 +1154,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
     dispatch_async(dispatch_get_main_queue(), ^{
         self->_listening = NO;
         self->_animGen++;
+        if (self->_hudPos == SM_HUD_POS_NONE) return;
         uint64_t gen = self->_animGen;
         self->_hasIcon = YES;
         self->_iconView.contentTintColor = nil;
@@ -1077,6 +1189,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
     dispatch_async(dispatch_get_main_queue(), ^{
         self->_listening = NO;
         self->_animGen++;
+        if (self->_hudPos == SM_HUD_POS_NONE) return;
         uint64_t gen = self->_animGen;
         self->_hasIcon = YES;
         NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium];
@@ -1111,6 +1224,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
         self->_listening = NO;
         self->_animGen++;
         atomic_store(&g_hud_level, 0.0f);
+        if (self->_hudPos == SM_HUD_POS_NONE) return;
         self->_spring.target_reveal = 0.0f;
         self->_spring.target_slide_y = -5.0f;
         self->_spring.active = 1;
@@ -1122,7 +1236,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 
 - (void)runPreview {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self->_listening) return;
+        if (self->_listening || self->_hudPos == SM_HUD_POS_NONE) return;
         self->_animGen++;
         uint64_t gen = self->_animGen;
         self->_hasIcon = NO;
@@ -1185,7 +1299,6 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 
 @end
 
-// C HUD entry points
 void sm_hud_set_style(int32_t rim_mat, float r, float g, float b, float glow_gain, int32_t hud_pos) {
     float cr = sm_clamp01(r, 0.16f);
     float cg = sm_clamp01(g, 0.86f);
@@ -1193,6 +1306,7 @@ void sm_hud_set_style(int32_t rim_mat, float r, float g, float b, float glow_gai
     float gg = isfinite(glow_gain) ? glow_gain : 1.0f;
     if (gg < 0.4f) gg = 0.4f;
     if (gg > 2.0f) gg = 2.0f;
+    int32_t pos = (hud_pos >= 0 && hud_pos <= 2) ? hud_pos : SM_HUD_POS_TOP;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!g_hud) return;
         g_hud.rimMat = rim_mat;
@@ -1200,26 +1314,24 @@ void sm_hud_set_style(int32_t rim_mat, float r, float g, float b, float glow_gai
         g_hud.customG = cg;
         g_hud.customB = cb;
         g_hud.glowGain = gg;
-        g_hud.hudPos = (hud_pos == 1) ? 1 : 0;
-        [g_hud repositionForPointer];
+        g_hud.hudPos = pos;
+        if (pos == SM_HUD_POS_NONE) {
+            [g_hud stopDisplayLoop];
+        } else {
+            [g_hud repositionForPointer];
+        }
     });
 }
 
 void sm_hud_arm_listen(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!g_hud) return;
-        [g_hud armListen];
-    });
+    dispatch_async(dispatch_get_main_queue(), ^{ if (g_hud) [g_hud armListen]; });
 }
 
 void sm_hud_update_partial(const uint8_t *primary, size_t plen,
                            const uint8_t *secondary, size_t slen) {
     NSString *p = (primary && plen) ? [[NSString alloc] initWithBytes:primary length:plen encoding:NSUTF8StringEncoding] : @"";
     NSString *s = (secondary && slen) ? [[NSString alloc] initWithBytes:secondary length:slen encoding:NSUTF8StringEncoding] : @"";
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!g_hud) return;
-        [g_hud updatePrimary:(p ?: @"") secondary:(s ?: @"")];
-    });
+    dispatch_async(dispatch_get_main_queue(), ^{ if (g_hud) [g_hud updatePrimary:(p ?: @"") secondary:(s ?: @"")]; });
 }
 
 void sm_hud_snap(const uint8_t *title, size_t tlen,
@@ -1232,95 +1344,323 @@ void sm_hud_snap(const uint8_t *title, size_t tlen,
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!g_hud) return;
         NSImage *icon = nil;
-        if (pid > 0) {
-            icon = [NSRunningApplication runningApplicationWithProcessIdentifier:pid].icon;
-        }
-        if (!icon && ip.length > 0) {
-            icon = [NSWorkspace.sharedWorkspace iconForFile:ip];
-        }
-        if (!icon) {
-            icon = [NSImage imageWithSystemSymbolName:@"app.fill" accessibilityDescription:nil];
-        }
+        if (pid > 0) icon = [NSRunningApplication runningApplicationWithProcessIdentifier:pid].icon;
+        if (!icon && ip.length > 0) icon = [NSWorkspace.sharedWorkspace iconForFile:ip];
+        if (!icon) icon = [NSImage imageWithSystemSymbolName:@"app.fill" accessibilityDescription:nil];
         [g_hud showSnapTitle:(t ?: @"") secondary:(s ?: @"") icon:icon];
     });
 }
 
 void sm_hud_no_match(const uint8_t *heard, size_t hlen) {
     NSString *h = (heard && hlen) ? [[NSString alloc] initWithBytes:heard length:hlen encoding:NSUTF8StringEncoding] : @"";
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!g_hud) return;
-        [g_hud showNoMatchHeard:(h ?: @"")];
-    });
+    dispatch_async(dispatch_get_main_queue(), ^{ if (g_hud) [g_hud showNoMatchHeard:(h ?: @"")]; });
 }
 
 void sm_hud_cancel(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!g_hud) return;
-        [g_hud cancelHide];
-    });
+    dispatch_async(dispatch_get_main_queue(), ^{ if (g_hud) [g_hud cancelHide]; });
 }
 
 void sm_hud_preview(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!g_hud) return;
-        [g_hud runPreview];
-    });
+    dispatch_async(dispatch_get_main_queue(), ^{ if (g_hud) [g_hud runPreview]; });
 }
 
 // -----------------------------------------------------------------------------
-// Warm Audio Capture + Background Sherpa-ONNX Decoding Queue
+// Smart CoreAudio Discovery + Input-Only AUHAL (AirPods-safe!)
 // -----------------------------------------------------------------------------
-static AVAudioEngine *g_audio_engine = nil;
-static AVAudioConverter *g_converter = nil;
-static AVAudioFormat *g_target_fmt = nil;
-static double g_input_rate = 0.0;
-static BOOL g_audio_running = NO;
+typedef struct SmAudioDevInfo {
+    AudioDeviceID dev_id;
+    char uid[256];
+    char name[256];
+    int32_t transport;
+    BOOL is_default;
+} SmAudioDevInfo;
 
+#define SM_MAX_AUDIO_DEVS 32
 #define RING_CAP 2400
+#define AUHAL_SCRATCH_CAP 4096
+
+static dispatch_queue_t g_audio_ctrl_q = nil;
+static dispatch_queue_t g_asr_q = nil;
+static _Atomic(uint64_t) g_asr_rec = 0;
+static _Atomic(BOOL) g_audio_running = NO;
+static _Atomic(BOOL) g_audio_warm_wanted = YES;
+static _Atomic(uint64_t) g_cold_start_gen = 0;
+
+static pthread_mutex_t g_audio_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
+static int32_t g_audio_input_mode = SM_AUDIO_INPUT_AUTO;
+static char g_audio_pinned_uid[256];
+static int32_t g_audio_warm_policy = SM_WARM_SMART;
+static char g_audio_status_line[384] = "Detecting microphone...";
+static AudioDeviceID g_active_dev_id = kAudioObjectUnknown;
+static char g_active_dev_uid[256];
+
 static pthread_mutex_t g_audio_mu = PTHREAD_MUTEX_INITIALIZER;
 static float g_ring[RING_CAP];
 static int g_ring_w = 0;
 static int g_ring_count = 0;
 static BOOL g_streaming = NO;
 static uint64_t g_asr_gen = 0;
-
-static dispatch_queue_t g_asr_q = nil;
-static _Atomic(uint64_t) g_asr_rec = 0;
-static _Atomic(BOOL) g_warm_mic = YES;
 static uint64_t g_asr_stream = 0;
 static uint64_t g_asr_stream_gen = 0;
 static char g_last_partial[512];
 
-static void handle_audio_buffer(AVAudioPCMBuffer *buffer) {
-    if (!g_converter || !g_target_fmt) return;
-    double ratio = 16000.0 / (g_input_rate > 1.0 ? g_input_rate : 48000.0);
-    AVAudioFrameCount outCap = (AVAudioFrameCount)((double)buffer.frameLength * ratio + 32.0);
-    AVAudioPCMBuffer *outBuf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:g_target_fmt frameCapacity:outCap];
-    if (!outBuf) return;
+static AudioComponentInstance g_auhal = NULL;
+static double g_auhal_hw_rate = 48000.0;
+static float g_auhal_scratch[AUHAL_SCRATCH_CAP];
+static double g_resample_pos = 0.0;
+static float g_resample_prev = 0.0f;
+static BOOL g_resample_has_prev = NO;
+static float g_chunk_buf[480];
+static int g_chunk_len = 0;
 
-    __block BOOL supplied = NO;
-    NSError *err = nil;
-    [g_converter convertToBuffer:outBuf error:&err withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount inNumberOfPackets, AVAudioConverterInputStatus *outStatus) {
-        (void)inNumberOfPackets;
-        if (supplied) {
-            *outStatus = AVAudioConverterInputStatus_NoDataNow;
-            return nil;
+static BOOL is_clamshell_closed(void) {
+    io_registry_entry_t root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"));
+    if (!root) return NO;
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(root, CFSTR("AppleClamshellState"), kCFAllocatorDefault, 0);
+    IOObjectRelease(root);
+    if (!prop) return NO;
+    BOOL closed = NO;
+    if (CFGetTypeID(prop) == CFBooleanGetTypeID()) {
+        closed = CFBooleanGetValue((CFBooleanRef)prop) ? YES : NO;
+    }
+    CFRelease(prop);
+    return closed;
+}
+
+static int32_t classify_transport(uint32_t t) {
+    switch (t) {
+        case kAudioDeviceTransportTypeBuiltIn:
+            return SM_TRANSPORT_BUILTIN;
+        case kAudioDeviceTransportTypeBluetooth:
+        case kAudioDeviceTransportTypeBluetoothLE:
+        case kAudioDeviceTransportTypeAirPlay:
+            return SM_TRANSPORT_BLUETOOTH;
+        case kAudioDeviceTransportTypeContinuityCaptureWired:
+        case kAudioDeviceTransportTypeContinuityCaptureWireless:
+            return SM_TRANSPORT_CONTINUITY;
+        case kAudioDeviceTransportTypeUSB:
+        case kAudioDeviceTransportTypeThunderbolt:
+        case kAudioDeviceTransportTypeFireWire:
+        case kAudioDeviceTransportTypePCI:
+        case kAudioDeviceTransportTypeDisplayPort:
+        case kAudioDeviceTransportTypeHDMI:
+        case kAudioDeviceTransportTypeAVB:
+            return SM_TRANSPORT_WIRED;
+        case kAudioDeviceTransportTypeVirtual:
+        case kAudioDeviceTransportTypeAggregate:
+        default:
+            return SM_TRANSPORT_VIRTUAL;
+    }
+}
+
+static const char *transport_label(int32_t kind) {
+    switch (kind) {
+        case SM_TRANSPORT_BUILTIN: return "Built-in";
+        case SM_TRANSPORT_WIRED: return "USB / Wired";
+        case SM_TRANSPORT_BLUETOOTH: return "Bluetooth";
+        case SM_TRANSPORT_CONTINUITY: return "Continuity";
+        default: return "Virtual";
+    }
+}
+
+static BOOL is_bt_or_continuity(int32_t kind) {
+    return kind == SM_TRANSPORT_BLUETOOTH || kind == SM_TRANSPORT_CONTINUITY;
+}
+
+static BOOL copy_cfstr_utf8(CFStringRef s, char *out, size_t cap) {
+    if (!s || CFGetTypeID(s) != CFStringGetTypeID() || cap == 0) {
+        if (cap > 0) out[0] = '\0';
+        return NO;
+    }
+    return CFStringGetCString(s, out, (CFIndex)cap, kCFStringEncodingUTF8) ? YES : NO;
+}
+
+static AudioDeviceID get_default_input_device(void) {
+    AudioDeviceID dev = kAudioObjectUnknown;
+    UInt32 sz = sizeof(dev);
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &sz, &dev) != noErr) {
+        return kAudioObjectUnknown;
+    }
+    return dev;
+}
+
+static int32_t enumerate_audio_inputs(SmAudioDevInfo *devs, int32_t max_devs) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 sz = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &sz) != noErr || sz == 0) {
+        return 0;
+    }
+    UInt32 total = sz / sizeof(AudioDeviceID);
+    AudioDeviceID *ids = (AudioDeviceID *)malloc(sz);
+    if (!ids) return 0;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &sz, ids) != noErr) {
+        free(ids);
+        return 0;
+    }
+    AudioDeviceID defId = get_default_input_device();
+    int32_t outCount = 0;
+
+    for (UInt32 i = 0; i < total && outCount < max_devs; i++) {
+        AudioDeviceID id = ids[i];
+        // Check alive
+        UInt32 alive = 1;
+        UInt32 asz = sizeof(alive);
+        AudioObjectPropertyAddress aliveAddr = {
+            kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+        };
+        if (AudioObjectGetPropertyData(id, &aliveAddr, 0, NULL, &asz, &alive) == noErr && alive == 0) continue;
+
+        // Check input channels > 0
+        AudioObjectPropertyAddress cfgAddr = {
+            kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyScopeInput, kAudioObjectPropertyElementMain
+        };
+        UInt32 csz = 0;
+        if (AudioObjectGetPropertyDataSize(id, &cfgAddr, 0, NULL, &csz) != noErr || csz == 0) continue;
+        AudioBufferList *abl = (AudioBufferList *)malloc(csz);
+        if (!abl) continue;
+        UInt32 inCh = 0;
+        if (AudioObjectGetPropertyData(id, &cfgAddr, 0, NULL, &csz, abl) == noErr) {
+            for (UInt32 b = 0; b < abl->mNumberBuffers; b++) inCh += abl->mBuffers[b].mNumberChannels;
         }
-        supplied = YES;
-        *outStatus = AVAudioConverterInputStatus_HaveData;
-        return buffer;
-    }];
-    if (err || outBuf.frameLength == 0 || !outBuf.floatChannelData) return;
+        free(abl);
+        if (inCh == 0) continue;
 
-    float *ch = outBuf.floatChannelData[0];
-    int count = (int)outBuf.frameLength;
+        SmAudioDevInfo *d = &devs[outCount];
+        memset(d, 0, sizeof(*d));
+        d->dev_id = id;
+        d->is_default = (id == defId);
+
+        CFStringRef uidRef = NULL;
+        UInt32 usz = sizeof(uidRef);
+        AudioObjectPropertyAddress uidAddr = {
+            kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+        };
+        if (AudioObjectGetPropertyData(id, &uidAddr, 0, NULL, &usz, &uidRef) == noErr && uidRef) {
+            copy_cfstr_utf8(uidRef, d->uid, sizeof(d->uid));
+            CFRelease(uidRef);
+        }
+        if (d->uid[0] == '\0') continue;
+
+        CFStringRef nameRef = NULL;
+        UInt32 nsz = sizeof(nameRef);
+        AudioObjectPropertyAddress nameAddr = {
+            kAudioDevicePropertyDeviceNameCFString, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+        };
+        if (AudioObjectGetPropertyData(id, &nameAddr, 0, NULL, &nsz, &nameRef) == noErr && nameRef) {
+            copy_cfstr_utf8(nameRef, d->name, sizeof(d->name));
+            CFRelease(nameRef);
+        }
+        if (d->name[0] == '\0') strncpy(d->name, "Microphone", sizeof(d->name) - 1);
+
+        UInt32 trans = 0;
+        UInt32 tsz = sizeof(trans);
+        AudioObjectPropertyAddress transAddr = {
+            kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+        };
+        if (AudioObjectGetPropertyData(id, &transAddr, 0, NULL, &tsz, &trans) == noErr) {
+            d->transport = classify_transport(trans);
+        } else {
+            d->transport = SM_TRANSPORT_VIRTUAL;
+        }
+        // Extra safety: catch AirPods/Bluetooth virtual wrappers by name if transport lied
+        if (!is_bt_or_continuity(d->transport)) {
+            if (strcasestr(d->name, "airpods") != NULL) {
+                d->transport = SM_TRANSPORT_BLUETOOTH;
+            }
+        }
+        outCount++;
+    }
+    free(ids);
+    return outCount;
+}
+
+static BOOL resolve_audio_target(SmAudioDevInfo *outDev, BOOL *outWarmWanted, char *statusOut, size_t statusCap) {
+    SmAudioDevInfo devs[SM_MAX_AUDIO_DEVS];
+    int32_t count = enumerate_audio_inputs(devs, SM_MAX_AUDIO_DEVS);
+    if (count == 0) {
+        if (outWarmWanted) *outWarmWanted = NO;
+        if (statusOut && statusCap > 0) snprintf(statusOut, statusCap, "No microphone found");
+        return NO;
+    }
+
+    pthread_mutex_lock(&g_audio_cfg_mu);
+    int32_t mode = g_audio_input_mode;
+    int32_t warmPolicy = g_audio_warm_policy;
+    char pinned[256];
+    strncpy(pinned, g_audio_pinned_uid, sizeof(pinned) - 1);
+    pinned[sizeof(pinned) - 1] = '\0';
+    pthread_mutex_unlock(&g_audio_cfg_mu);
+
+    int defIx = -1, wiredIx = -1, builtinIx = -1, pinIx = -1;
+    BOOL lidClosed = is_clamshell_closed();
+    for (int i = 0; i < count; i++) {
+        if (devs[i].is_default) defIx = i;
+        if (devs[i].transport == SM_TRANSPORT_WIRED && wiredIx < 0) wiredIx = i;
+        if (devs[i].transport == SM_TRANSPORT_BUILTIN && !lidClosed && builtinIx < 0) builtinIx = i;
+        if (pinned[0] != '\0' && strcmp(devs[i].uid, pinned) == 0) pinIx = i;
+    }
+
+    int chosen = -1;
+    BOOL avoidedBt = NO;
+    if (mode == SM_AUDIO_INPUT_DEVICE && pinIx >= 0) {
+        chosen = pinIx;
+    } else if (mode == SM_AUDIO_INPUT_DEFAULT && defIx >= 0) {
+        chosen = defIx;
+    } else {
+        // SM_AUDIO_INPUT_AUTO (or pinned unplugged fallback)
+        if (defIx >= 0 && !is_bt_or_continuity(devs[defIx].transport)) {
+            chosen = defIx;
+        } else {
+            if (defIx >= 0 && is_bt_or_continuity(devs[defIx].transport)) avoidedBt = YES;
+            if (wiredIx >= 0) chosen = wiredIx;
+            else if (builtinIx >= 0) chosen = builtinIx;
+            else if (defIx >= 0) chosen = defIx;
+            else chosen = 0;
+        }
+    }
+
+    *outDev = devs[chosen];
+    BOOL warm = NO;
+    if (warmPolicy == SM_WARM_ALWAYS) warm = YES;
+    else if (warmPolicy == SM_WARM_ON_DEMAND) warm = NO;
+    else warm = !is_bt_or_continuity(outDev->transport);
+
+    if (outWarmWanted) *outWarmWanted = warm;
+    if (statusOut && statusCap > 0) {
+        if (warmPolicy == SM_WARM_ON_DEMAND) {
+            snprintf(statusOut, statusCap, "%s · %s · On-demand (opens only while summoning)",
+                     outDev->name, transport_label(outDev->transport));
+        } else if (avoidedBt && !is_bt_or_continuity(outDev->transport) && defIx >= 0) {
+            snprintf(statusOut, statusCap, "%s · %s · %s (%s stays in Hi-Fi stereo)",
+                     outDev->name, transport_label(outDev->transport),
+                     warm ? "Warm" : "On-demand", devs[defIx].name);
+        } else {
+            snprintf(statusOut, statusCap, "%s · %s · %s",
+                     outDev->name, transport_label(outDev->transport),
+                     warm ? "Warm" : "On-demand");
+        }
+    }
+    return YES;
+}
+
+static void push_16k_samples(const float *samples, int count) {
+    if (count <= 0) return;
     BOOL emit = NO;
     uint64_t gen = 0;
     float *chunkCopy = NULL;
 
     pthread_mutex_lock(&g_audio_mu);
     for (int i = 0; i < count; i++) {
-        g_ring[g_ring_w] = ch[i];
+        g_ring[g_ring_w] = samples[i];
         g_ring_w = (g_ring_w + 1) % RING_CAP;
         if (g_ring_count < RING_CAP) g_ring_count++;
     }
@@ -1328,14 +1668,14 @@ static void handle_audio_buffer(AVAudioPCMBuffer *buffer) {
         emit = YES;
         gen = g_asr_gen;
         chunkCopy = (float *)malloc(sizeof(float) * (size_t)count);
-        if (chunkCopy) memcpy(chunkCopy, ch, sizeof(float) * (size_t)count);
+        if (chunkCopy) memcpy(chunkCopy, samples, sizeof(float) * (size_t)count);
     }
     pthread_mutex_unlock(&g_audio_mu);
 
     if (emit && chunkCopy) {
         float sumSq = 0.0f;
         for (int i = 0; i < count; i++) sumSq += chunkCopy[i] * chunkCopy[i];
-        float rms = sqrtf(sumSq / (float)(count > 0 ? count : 1));
+        float rms = sqrtf(sumSq / (float)count);
         float lvl = powf(rms * 9.0f, 0.65f);
         if (lvl > 1.0f) lvl = 1.0f;
         if (g_hud) [g_hud setLevel:lvl];
@@ -1361,81 +1701,312 @@ static void handle_audio_buffer(AVAudioPCMBuffer *buffer) {
     }
 }
 
-static void stop_audio_if_running(void) {
-    if (!g_audio_engine || !g_audio_running) return;
-    [g_audio_engine.inputNode removeTapOnBus:0];
-    [g_audio_engine stop];
-    g_audio_running = NO;
+static OSStatus auhal_input_cb(void *inRefCon,
+                               AudioUnitRenderActionFlags *ioActionFlags,
+                               const AudioTimeStamp *inTimeStamp,
+                               UInt32 inBusNumber,
+                               UInt32 inNumberFrames,
+                               AudioBufferList *ioData) {
+    (void)inRefCon; (void)ioData;
+    if (!g_auhal || inNumberFrames == 0) return noErr;
+    UInt32 nFrames = inNumberFrames > AUHAL_SCRATCH_CAP ? AUHAL_SCRATCH_CAP : inNumberFrames;
+
+    AudioBufferList abl;
+    abl.mNumberBuffers = 1;
+    abl.mBuffers[0].mNumberChannels = 1;
+    abl.mBuffers[0].mDataByteSize = nFrames * sizeof(float);
+    abl.mBuffers[0].mData = g_auhal_scratch;
+
+    OSStatus err = AudioUnitRender(g_auhal, ioActionFlags, inTimeStamp, inBusNumber, nFrames, &abl);
+    if (err != noErr) return err;
+
+    double ratio = g_auhal_hw_rate / 16000.0;
+    if (ratio < 0.25) ratio = 1.0;
+
+    if (fabs(ratio - 1.0) < 0.001) {
+        for (UInt32 i = 0; i < nFrames; i++) {
+            g_chunk_buf[g_chunk_len++] = g_auhal_scratch[i];
+            if (g_chunk_len >= 480) {
+                push_16k_samples(g_chunk_buf, g_chunk_len);
+                g_chunk_len = 0;
+            }
+        }
+        return noErr;
+    }
+
+    double pos = g_resample_pos;
+    float prev = g_resample_has_prev ? g_resample_prev : g_auhal_scratch[0];
+    while (pos < (double)nFrames) {
+        int idx = (int)floor(pos);
+        float frac = (float)(pos - (double)idx);
+        float s0 = (idx <= 0) ? prev : g_auhal_scratch[idx - 1];
+        float s1 = (idx < (int)nFrames) ? g_auhal_scratch[idx] : g_auhal_scratch[nFrames - 1];
+        g_chunk_buf[g_chunk_len++] = s0 + (s1 - s0) * frac;
+        if (g_chunk_len >= 480) {
+            push_16k_samples(g_chunk_buf, g_chunk_len);
+            g_chunk_len = 0;
+        }
+        pos += ratio;
+    }
+    g_resample_pos = pos - (double)nFrames;
+    g_resample_prev = g_auhal_scratch[nFrames - 1];
+    g_resample_has_prev = YES;
+    return noErr;
+}
+
+static void auhal_stop_locked_q(void) {
+    if (!g_auhal) {
+        atomic_store(&g_audio_running, NO);
+        return;
+    }
+    AudioOutputUnitStop(g_auhal);
+    AudioUnitUninitialize(g_auhal);
+    AudioComponentInstanceDispose(g_auhal);
+    g_auhal = NULL;
+    atomic_store(&g_audio_running, NO);
     pthread_mutex_lock(&g_audio_mu);
     g_ring_w = 0;
     g_ring_count = 0;
+    g_chunk_len = 0;
+    g_resample_pos = 0.0;
+    g_resample_has_prev = NO;
     pthread_mutex_unlock(&g_audio_mu);
     sm_log_cstr("audio_stopped");
 }
 
-static BOOL start_audio_if_authorized(void) {
+static BOOL auhal_start_on_q(const SmAudioDevInfo *dev) {
     if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
         return NO;
     }
-    if (g_audio_running) return YES;
-    if (!g_audio_engine) {
-        g_audio_engine = [[AVAudioEngine alloc] init];
-        g_target_fmt = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
-                                                        sampleRate:16000.0
-                                                          channels:1
-                                                       interleaved:NO];
+    if (atomic_load(&g_audio_running) && g_active_dev_id == dev->dev_id) return YES;
+    auhal_stop_locked_q();
+
+    AudioComponentDescription desc = {
+        .componentType = kAudioUnitType_Output,
+        .componentSubType = kAudioUnitSubType_HALOutput,
+        .componentManufacturer = kAudioUnitManufacturer_Apple,
+        .componentFlags = 0,
+        .componentFlagsMask = 0,
+    };
+    AudioComponent comp = AudioComponentFindNext(NULL, &desc);
+    if (!comp) {
+        sm_log_cstr("auhal_err no_component");
+        return NO;
     }
-    AVAudioInputNode *input = g_audio_engine.inputNode;
-    AVAudioFormat *hw = [input outputFormatForBus:0];
-    if (hw.sampleRate <= 0 || hw.channelCount == 0) return NO;
-    g_converter = [[AVAudioConverter alloc] initFromFormat:hw toFormat:g_target_fmt];
-    g_input_rate = hw.sampleRate;
-    [input removeTapOnBus:0];
-    AVAudioFrameCount frames = (AVAudioFrameCount)(hw.sampleRate * 0.03);
-    if (frames < 256) frames = 256;
-    [input installTapOnBus:0 bufferSize:frames format:hw block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
-        (void)when;
-        handle_audio_buffer(buffer);
-    }];
-    NSError *err = nil;
-    [g_audio_engine prepare];
-    if ([g_audio_engine startAndReturnError:&err]) {
-        g_audio_running = YES;
-        sm_log_fmt(@"audio_started sr=%.1f ch=%u", hw.sampleRate, hw.channelCount);
-        return YES;
+    AudioComponentInstance unit = NULL;
+    OSStatus err = AudioComponentInstanceNew(comp, &unit);
+    if (err != noErr || !unit) {
+        sm_log_fmt(@"auhal_err instance=%d", (int)err);
+        return NO;
     }
-    [input removeTapOnBus:0];
-    sm_log_fmt(@"audio_start_err %@", err.localizedDescription ?: @"unknown");
-    return NO;
+
+    // Input-only: enable Bus 1 input, DISABLE Bus 0 output (never touches AirPods A2DP!)
+    UInt32 enableIO = 1;
+    err = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &enableIO, sizeof(enableIO));
+    if (err != noErr) { AudioComponentInstanceDispose(unit); sm_log_fmt(@"auhal_err en_in=%d", (int)err); return NO; }
+
+    UInt32 disableIO = 0;
+    err = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &disableIO, sizeof(disableIO));
+    if (err != noErr) { AudioComponentInstanceDispose(unit); sm_log_fmt(@"auhal_err dis_out=%d", (int)err); return NO; }
+
+    AudioDeviceID targetId = dev->dev_id;
+    err = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &targetId, sizeof(targetId));
+    if (err != noErr) { AudioComponentInstanceDispose(unit); sm_log_fmt(@"auhal_err set_dev=%d", (int)err); return NO; }
+
+    AudioStreamBasicDescription hwFmt;
+    memset(&hwFmt, 0, sizeof(hwFmt));
+    UInt32 fsz = sizeof(hwFmt);
+    err = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &hwFmt, &fsz);
+    if (err != noErr || hwFmt.mSampleRate <= 0.0) {
+        AudioComponentInstanceDispose(unit);
+        sm_log_fmt(@"auhal_err hw_fmt=%d sr=%.1f", (int)err, hwFmt.mSampleRate);
+        return NO;
+    }
+
+    double hwRate = hwFmt.mSampleRate;
+    AudioStreamBasicDescription clientFmt;
+    memset(&clientFmt, 0, sizeof(clientFmt));
+    clientFmt.mSampleRate = hwRate;
+    clientFmt.mFormatID = kAudioFormatLinearPCM;
+    clientFmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    clientFmt.mBytesPerPacket = sizeof(float);
+    clientFmt.mFramesPerPacket = 1;
+    clientFmt.mBytesPerFrame = sizeof(float);
+    clientFmt.mChannelsPerFrame = 1;
+    clientFmt.mBitsPerChannel = 32;
+
+    err = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &clientFmt, sizeof(clientFmt));
+    if (err != noErr) {
+        AudioComponentInstanceDispose(unit);
+        sm_log_fmt(@"auhal_err client_fmt=%d", (int)err);
+        return NO;
+    }
+
+    UInt32 maxFrames = AUHAL_SCRATCH_CAP;
+    AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, sizeof(maxFrames));
+
+    AURenderCallbackStruct cb = { .inputProc = auhal_input_cb, .inputProcRefCon = NULL };
+    err = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0, &cb, sizeof(cb));
+    if (err != noErr) {
+        AudioComponentInstanceDispose(unit);
+        sm_log_fmt(@"auhal_err set_cb=%d", (int)err);
+        return NO;
+    }
+
+    g_auhal = unit;
+    g_auhal_hw_rate = hwRate;
+    g_resample_pos = 0.0;
+    g_resample_has_prev = NO;
+    g_chunk_len = 0;
+
+    err = AudioUnitInitialize(unit);
+    if (err != noErr) {
+        g_auhal = NULL;
+        AudioComponentInstanceDispose(unit);
+        sm_log_fmt(@"auhal_err init=%d", (int)err);
+        return NO;
+    }
+
+    err = AudioOutputUnitStart(unit);
+    if (err != noErr) {
+        g_auhal = NULL;
+        AudioUnitUninitialize(unit);
+        AudioComponentInstanceDispose(unit);
+        sm_log_fmt(@"auhal_err start=%d", (int)err);
+        return NO;
+    }
+
+    pthread_mutex_lock(&g_audio_cfg_mu);
+    g_active_dev_id = dev->dev_id;
+    strncpy(g_active_dev_uid, dev->uid, sizeof(g_active_dev_uid) - 1);
+    g_active_dev_uid[sizeof(g_active_dev_uid) - 1] = '\0';
+    pthread_mutex_unlock(&g_audio_cfg_mu);
+
+    atomic_store(&g_audio_running, YES);
+    sm_log_fmt(@"audio_started backend=auhal dev=\"%s\" transport=%s sr=%.1f", dev->name, transport_label(dev->transport), hwRate);
+    return YES;
 }
 
-void sm_host_set_warm_mic(int32_t enabled) {
-    BOOL want = (enabled != 0);
-    atomic_store(&g_warm_mic, want);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (want) {
-            if (!g_audio_running) {
-                start_audio_if_authorized();
-                push_event(SM_EV_PERM_CHANGED, 0, 0, NULL);
-            }
-        } else {
-            pthread_mutex_lock(&g_audio_mu);
-            BOOL busy = g_streaming;
-            pthread_mutex_unlock(&g_audio_mu);
-            if (!busy && g_audio_running) {
-                stop_audio_if_running();
-                push_event(SM_EV_PERM_CHANGED, 0, 0, NULL);
-            }
+static void reconcile_audio_on_q(BOOL notify) {
+    SmAudioDevInfo dev;
+    BOOL warmWanted = NO;
+    char status[384];
+    BOOL found = resolve_audio_target(&dev, &warmWanted, status, sizeof(status));
+    atomic_store(&g_audio_warm_wanted, warmWanted);
+
+    pthread_mutex_lock(&g_audio_cfg_mu);
+    strncpy(g_audio_status_line, status, sizeof(g_audio_status_line) - 1);
+    g_audio_status_line[sizeof(g_audio_status_line) - 1] = '\0';
+    pthread_mutex_unlock(&g_audio_cfg_mu);
+
+    if (!found) {
+        auhal_stop_locked_q();
+        if (notify) {
+            push_event(SM_EV_AUDIO_CHANGED, 0, 0, NULL);
+            push_event(SM_EV_PERM_CHANGED, 0, 0, NULL);
         }
+        return;
+    }
+
+    pthread_mutex_lock(&g_audio_mu);
+    BOOL busy = g_streaming;
+    pthread_mutex_unlock(&g_audio_mu);
+
+    if (warmWanted || busy) {
+        if (!atomic_load(&g_audio_running) || g_active_dev_id != dev.dev_id) {
+            auhal_start_on_q(&dev);
+        }
+    } else if (atomic_load(&g_audio_running)) {
+        auhal_stop_locked_q();
+    }
+
+    if (notify) {
+        push_event(SM_EV_AUDIO_CHANGED, 0, 0, NULL);
+        push_event(SM_EV_PERM_CHANGED, 0, 0, NULL);
+    }
+}
+
+static _Atomic(int32_t) g_audio_reconcile_seq = 0;
+
+static void schedule_audio_reconcile(void) {
+    int32_t seq = atomic_fetch_add(&g_audio_reconcile_seq, 1) + 1;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), g_audio_ctrl_q, ^{
+        if (atomic_load(&g_audio_reconcile_seq) != seq) return;
+        reconcile_audio_on_q(YES);
     });
 }
 
+int32_t sm_host_list_audio_inputs(uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    SmAudioDevInfo devs[SM_MAX_AUDIO_DEVS];
+    int32_t count = enumerate_audio_inputs(devs, SM_MAX_AUDIO_DEVS);
+    SmAudioDevInfo resolved;
+    BOOL warmWanted = NO;
+    BOOL hasResolved = resolve_audio_target(&resolved, &warmWanted, NULL, 0);
+
+    NSMutableString *tsv = [NSMutableString stringWithCapacity:1024];
+    for (int32_t i = 0; i < count; i++) {
+        BOOL active = hasResolved && (devs[i].dev_id == resolved.dev_id);
+        [tsv appendFormat:@"%@\t%@\t%d\t%d\t%d\t%d\n",
+            sanitize_tsv([NSString stringWithUTF8String:devs[i].uid] ?: @""),
+            sanitize_tsv([NSString stringWithUTF8String:devs[i].name] ?: @"Microphone"),
+            devs[i].transport,
+            devs[i].is_default ? 1 : 0,
+            active ? 1 : 0,
+            (active && warmWanted) ? 1 : 0];
+    }
+    NSData *utf8 = [tsv dataUsingEncoding:NSUTF8StringEncoding];
+    size_t n = utf8.length;
+    if (n > cap) {
+        const uint8_t *bytes = (const uint8_t *)utf8.bytes;
+        size_t cut = cap;
+        while (cut > 0 && bytes[cut - 1] != '\n') cut--;
+        n = cut;
+    }
+    if (n > 0) memcpy(out, utf8.bytes, n);
+    return (int32_t)n;
+}
+
+void sm_host_set_audio_policy(int32_t input_mode, const uint8_t *uid, size_t uid_len, int32_t warm_policy) {
+    pthread_mutex_lock(&g_audio_cfg_mu);
+    g_audio_input_mode = (input_mode >= 0 && input_mode <= 2) ? input_mode : SM_AUDIO_INPUT_AUTO;
+    g_audio_warm_policy = (warm_policy >= 0 && warm_policy <= 2) ? warm_policy : SM_WARM_SMART;
+    if (uid && uid_len > 0) {
+        size_t n = uid_len < sizeof(g_audio_pinned_uid) - 1 ? uid_len : sizeof(g_audio_pinned_uid) - 1;
+        memcpy(g_audio_pinned_uid, uid, n);
+        g_audio_pinned_uid[n] = '\0';
+    } else {
+        g_audio_pinned_uid[0] = '\0';
+    }
+    pthread_mutex_unlock(&g_audio_cfg_mu);
+    if (g_audio_ctrl_q) {
+        dispatch_async(g_audio_ctrl_q, ^{ reconcile_audio_on_q(YES); });
+    }
+}
+
+int32_t sm_host_audio_status_line(uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    pthread_mutex_lock(&g_audio_cfg_mu);
+    size_t n = sm_utf8_safe_len(g_audio_status_line, cap);
+    if (n > 0) memcpy(out, g_audio_status_line, n);
+    pthread_mutex_unlock(&g_audio_cfg_mu);
+    return (int32_t)n;
+}
+
 void sm_host_asr_begin(uint64_t gen) {
-    if (!atomic_load(&g_warm_mic)) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            start_audio_if_authorized();
+    atomic_store(&g_cold_start_gen, gen);
+    if (!atomic_load(&g_audio_running)) {
+        dispatch_async(g_audio_ctrl_q, ^{
+            if (atomic_load(&g_cold_start_gen) != gen) return;
+            SmAudioDevInfo dev;
+            BOOL warmWanted = NO;
+            if (resolve_audio_target(&dev, &warmWanted, NULL, 0)) {
+                if (atomic_load(&g_cold_start_gen) != gen) return;
+                auhal_start_on_q(&dev);
+            }
         });
     }
+
     int take = 0;
     float *pre = NULL;
     pthread_mutex_lock(&g_audio_mu);
@@ -1447,20 +2018,12 @@ void sm_host_asr_begin(uint64_t gen) {
             for (int i = 0; i < take; i++) pre[i] = g_ring[(start + i) % RING_CAP];
         }
     }
-    // Enqueue stream creation before flipping g_streaming so chunk 0 always
-    // executes after stream creation on the serial g_asr_q.
     dispatch_async(g_asr_q, ^{
-        if (g_asr_stream) {
-            sm_asr_stream_free(g_asr_stream);
-            g_asr_stream = 0;
-        }
+        if (g_asr_stream) { sm_asr_stream_free(g_asr_stream); g_asr_stream = 0; }
         g_last_partial[0] = '\0';
         g_asr_stream_gen = gen;
         uint64_t rec = atomic_load(&g_asr_rec);
-        if (!rec) {
-            if (pre) free(pre);
-            return;
-        }
+        if (!rec) { if (pre) free(pre); return; }
         g_asr_stream = sm_asr_stream_new(rec);
         if (pre && take > 0 && g_asr_stream) {
             uint8_t txt[512];
@@ -1482,14 +2045,19 @@ void sm_host_asr_begin(uint64_t gen) {
 }
 
 void sm_host_asr_end_flush(uint64_t gen) {
+    uint64_t expected = gen;
+    atomic_compare_exchange_strong(&g_cold_start_gen, &expected, 0);
     pthread_mutex_lock(&g_audio_mu);
     if (g_asr_gen == gen) g_streaming = NO;
     pthread_mutex_unlock(&g_audio_mu);
     if (g_hud) [g_hud setLevel:0.0f];
 
-    if (!atomic_load(&g_warm_mic)) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            stop_audio_if_running();
+    if (!atomic_load(&g_audio_warm_wanted)) {
+        dispatch_async(g_audio_ctrl_q, ^{
+            pthread_mutex_lock(&g_audio_mu);
+            BOOL busy = g_streaming;
+            pthread_mutex_unlock(&g_audio_mu);
+            if (!busy && !atomic_load(&g_audio_warm_wanted)) auhal_stop_locked_q();
         });
     }
 
@@ -1510,14 +2078,19 @@ void sm_host_asr_end_flush(uint64_t gen) {
 }
 
 void sm_host_asr_cancel(uint64_t gen) {
+    uint64_t expected = gen;
+    atomic_compare_exchange_strong(&g_cold_start_gen, &expected, 0);
     pthread_mutex_lock(&g_audio_mu);
     if (g_asr_gen == gen) g_streaming = NO;
     pthread_mutex_unlock(&g_audio_mu);
     if (g_hud) [g_hud setLevel:0.0f];
 
-    if (!atomic_load(&g_warm_mic)) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            stop_audio_if_running();
+    if (!atomic_load(&g_audio_warm_wanted)) {
+        dispatch_async(g_audio_ctrl_q, ^{
+            pthread_mutex_lock(&g_audio_mu);
+            BOOL busy = g_streaming;
+            pthread_mutex_unlock(&g_audio_mu);
+            if (!busy && !atomic_load(&g_audio_warm_wanted)) auhal_stop_locked_q();
         });
     }
 
@@ -1531,7 +2104,7 @@ void sm_host_asr_cancel(uint64_t gen) {
 }
 
 // -----------------------------------------------------------------------------
-// First-run Streaming Speech Model Downloader
+// First-run Streaming Speech Model Downloader (SHA-256 verified)
 // -----------------------------------------------------------------------------
 static _Atomic(int32_t) g_model_status = SM_MODEL_MISSING;
 static _Atomic(int32_t) g_model_progress = 0;
@@ -1618,11 +2191,7 @@ static SMModelDownloader *g_downloader = nil;
 - (void)start {
     int32_t st = atomic_load(&g_model_status);
     if (st == SM_MODEL_DOWNLOADING || st == SM_MODEL_LOADING) return;
-    if (_session) {
-        [_session invalidateAndCancel];
-        _session = nil;
-        _task = nil;
-    }
+    if (_session) { [_session invalidateAndCancel]; _session = nil; _task = nil; }
     atomic_store(&g_model_status, SM_MODEL_DOWNLOADING);
     atomic_store(&g_model_progress, 0);
     _lastReportedPct = -1;
@@ -1631,8 +2200,7 @@ static SMModelDownloader *g_downloader = nil;
 
     NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
     _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
-    NSURL *url = [NSURL URLWithString:kModelArchiveURL];
-    _task = [_session downloadTaskWithURL:url];
+    _task = [_session downloadTaskWithURL:[NSURL URLWithString:kModelArchiveURL]];
     [_task resume];
 }
 
@@ -1656,10 +2224,8 @@ totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
 - (void)URLSession:(NSURLSession *)session
       downloadTask:(NSURLSessionDownloadTask *)downloadTask
 didFinishDownloadingToURL:(NSURL *)location {
-    (void)session;
     NSHTTPURLResponse *http = [downloadTask.response isKindOfClass:[NSHTTPURLResponse class]]
-        ? (NSHTTPURLResponse *)downloadTask.response
-        : nil;
+        ? (NSHTTPURLResponse *)downloadTask.response : nil;
     if (http && (http.statusCode < 200 || http.statusCode >= 300)) {
         sm_log_fmt(@"model_http_err status=%ld", (long)http.statusCode);
         atomic_store(&g_model_status, SM_MODEL_ERROR);
@@ -1679,7 +2245,6 @@ didFinishDownloadingToURL:(NSURL *)location {
 
     NSError *err = nil;
     if (![fm moveItemAtURL:location toURL:[NSURL fileURLWithPath:tmpArchive] error:&err]) {
-        sm_log_fmt(@"model_move_err %@", err.localizedDescription ?: @"unknown");
         atomic_store(&g_model_status, SM_MODEL_ERROR);
         push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Could not save model archive");
         [session finishTasksAndInvalidate];
@@ -1690,7 +2255,6 @@ didFinishDownloadingToURL:(NSURL *)location {
     NSString *gotSha = sha256_of_file(tmpArchive);
     if (!gotSha || ![gotSha isEqualToString:kModelArchiveSHA256]) {
         [fm removeItemAtPath:tmpArchive error:nil];
-        sm_log_fmt(@"model_sha_mismatch got=%@ want=%@", gotSha ?: @"nil", kModelArchiveSHA256);
         atomic_store(&g_model_status, SM_MODEL_ERROR);
         push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Model checksum verification failed");
         [session finishTasksAndInvalidate];
@@ -1703,11 +2267,9 @@ didFinishDownloadingToURL:(NSURL *)location {
     NSTask *tar = [[NSTask alloc] init];
     tar.executableURL = [NSURL fileURLWithPath:@"/usr/bin/tar"];
     tar.arguments = @[@"-xjf", tmpArchive, @"-C", tmpExtract];
-    BOOL launched = [tar launchAndReturnError:&err];
-    if (!launched) {
+    if (![tar launchAndReturnError:&err]) {
         [fm removeItemAtPath:tmpArchive error:nil];
         [fm removeItemAtPath:tmpExtract error:nil];
-        sm_log_fmt(@"model_tar_launch_err %@", err.localizedDescription ?: @"unknown");
         atomic_store(&g_model_status, SM_MODEL_ERROR);
         push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Could not launch tar extractor");
         [session finishTasksAndInvalidate];
@@ -1718,7 +2280,6 @@ didFinishDownloadingToURL:(NSURL *)location {
 
     if (tar.terminationStatus != 0) {
         [fm removeItemAtPath:tmpExtract error:nil];
-        sm_log_fmt(@"model_extract_err status=%d", tar.terminationStatus);
         atomic_store(&g_model_status, SM_MODEL_ERROR);
         push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Could not extract speech model");
         [session finishTasksAndInvalidate];
@@ -1731,14 +2292,11 @@ didFinishDownloadingToURL:(NSURL *)location {
     for (NSString *fn in req) {
         NSString *src = find_file_recursive(tmpExtract, fn);
         if (!src) { ok = NO; break; }
-        NSString *dst = [stageDir stringByAppendingPathComponent:fn];
-        if (![fm moveItemAtPath:src toPath:dst error:nil]) { ok = NO; break; }
+        if (![fm moveItemAtPath:src toPath:[stageDir stringByAppendingPathComponent:fn] error:nil]) { ok = NO; break; }
     }
     [fm removeItemAtPath:tmpExtract error:nil];
-
     if (!ok) {
         [fm removeItemAtPath:stageDir error:nil];
-        sm_log_cstr("model_missing_files_after_extract");
         atomic_store(&g_model_status, SM_MODEL_ERROR);
         push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Downloaded model archive incomplete");
         [session finishTasksAndInvalidate];
@@ -1749,7 +2307,6 @@ didFinishDownloadingToURL:(NSURL *)location {
     [fm removeItemAtPath:dest error:nil];
     if (![fm moveItemAtPath:stageDir toPath:dest error:&err]) {
         [fm removeItemAtPath:stageDir error:nil];
-        sm_log_fmt(@"model_swap_err %@", err.localizedDescription ?: @"unknown");
         atomic_store(&g_model_status, SM_MODEL_ERROR);
         push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Could not install speech model");
         [session finishTasksAndInvalidate];
@@ -1764,7 +2321,6 @@ didFinishDownloadingToURL:(NSURL *)location {
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
     (void)task;
     if (error && atomic_load(&g_model_status) == SM_MODEL_DOWNLOADING) {
-        sm_log_fmt(@"model_download_err %@", error.localizedDescription ?: @"unknown");
         atomic_store(&g_model_status, SM_MODEL_ERROR);
         push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, error.localizedDescription.UTF8String ?: "Download failed");
     }
@@ -1777,28 +2333,28 @@ didFinishDownloadingToURL:(NSURL *)location {
 
 @end
 
-int32_t sm_host_model_status(void) {
-    return atomic_load(&g_model_status);
-}
-
-int32_t sm_host_model_progress(void) {
-    return atomic_load(&g_model_progress);
-}
+int32_t sm_host_model_status(void) { return atomic_load(&g_model_status); }
+int32_t sm_host_model_progress(void) { return atomic_load(&g_model_progress); }
 
 void sm_host_start_model_download(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (model_files_present()) {
-            boot_asr_engine_async();
-            return;
-        }
+        if (model_files_present()) { boot_asr_engine_async(); return; }
         if (!g_downloader) g_downloader = [[SMModelDownloader alloc] init];
         [g_downloader start];
     });
 }
 
 // -----------------------------------------------------------------------------
-// Configurable CGEventTap (7 modifier presets + Custom key+mods, Hold / Double-tap, Capture)
+// Unified Keybind Engine (5-state machine, Hold / Tap / Hold-or-2x / 2x Tap)
 // -----------------------------------------------------------------------------
+typedef enum SmHkState {
+    SM_HK_IDLE = 0,
+    SM_HK_HOLD_ACTIVE = 1,
+    SM_HK_HOLD_SNAPPED = 2,
+    SM_HK_LOCKED = 3,
+    SM_HK_SUPPRESSED = 4,
+} SmHkState;
+
 static CFMachPortRef g_tap = NULL;
 static CFRunLoopSourceRef g_tap_src = NULL;
 static CFRunLoopRef g_tap_rl = NULL;
@@ -1806,29 +2362,32 @@ static dispatch_semaphore_t g_tap_exit_sem = nil;
 static BOOL g_tap_active = NO;
 
 static pthread_mutex_t g_hk_mu = PTHREAD_MUTEX_INITIALIZER;
-static int32_t g_hk_kind = SM_KEY_LEFT_OPT;
-static int32_t g_hk_keycode = -1;
-static uint32_t g_hk_mods = 0; // Carbon/CG normalized mask: bit0=cmd, bit1=opt, bit2=ctrl, bit3=shift
-static int32_t g_hk_mode = SM_MODE_HOLD;
+static int32_t g_trig_kind = SM_BIND_MODIFIER;
+static int32_t g_trig_kc = 58; // Left Option default
+static uint32_t g_trig_mods = SM_MOD_ALT;
+static int32_t g_trig_side = SM_SIDE_LEFT;
+static int32_t g_trig_mode = SM_MODE_HOLD_OR_2X;
+static uint32_t g_dtap_ms = 300;
+
+static int32_t g_cancel_kind = SM_BIND_KEY;
+static int32_t g_cancel_kc = 53; // Escape default
+static uint32_t g_cancel_mods = 0;
+
 static BOOL g_capturing = NO;
+static int32_t g_capture_target = SM_CAPTURE_TRIGGER;
+static BOOL g_cap_saw_key = NO;
+static uint32_t g_cap_peak_mods = 0;
+static int32_t g_cap_peak_mod_kc = -1;
+static int32_t g_cap_peak_side = SM_SIDE_EITHER;
 
-static BOOL g_trig_down = NO;
-static BOOL g_trig_cancelled = NO;
-static BOOL g_dtap_active = NO;
-static uint64_t g_last_tap_up_ms = 0;
+static SmHkState g_hk_state = SM_HK_IDLE;
+static BOOL g_trig_down_phys = NO;
+static BOOL g_lock_key_still_down = NO;
+static uint64_t g_hold_down_ms = 0;
+static uint64_t g_last_quick_tap_up_ms = 0;
 static uint64_t g_key_gen = 0;
-
-static BOOL is_fn_keycode(int64_t kc) {
-    switch (kc) {
-        case 122: case 120: case 99: case 118:
-        case 96: case 97: case 98: case 100:
-        case 101: case 109: case 103: case 111:
-        case 105: case 107: case 113: case 106:
-            return YES;
-        default:
-            return NO;
-    }
-}
+static uint64_t g_grace_pending_gen = 0;
+static BOOL g_down_dispatched = NO;
 
 // IOKit NX device-dependent modifier masks
 static const uint64_t kNxDevLShift = 0x00000002ULL;
@@ -1840,113 +2399,194 @@ static const uint64_t kNxDevRCtrl  = 0x00002000ULL;
 static const uint64_t kNxDevLAlt   = 0x00000020ULL;
 static const uint64_t kNxDevRAlt   = 0x00000040ULL;
 
-static uint32_t norm_mods(CGEventFlags f) {
+static uint32_t norm_mods(CGEventFlags f, int64_t kc) {
     uint32_t m = 0;
-    if (f & kCGEventFlagMaskCommand)   m |= 1u;
-    if (f & kCGEventFlagMaskAlternate) m |= 2u;
-    if (f & kCGEventFlagMaskControl)   m |= 4u;
-    if (f & kCGEventFlagMaskShift)     m |= 8u;
+    if (f & kCGEventFlagMaskCommand)   m |= SM_MOD_META;
+    if (f & kCGEventFlagMaskAlternate) m |= SM_MOD_ALT;
+    if (f & kCGEventFlagMaskControl)   m |= SM_MOD_CTRL;
+    if (f & kCGEventFlagMaskShift)     m |= SM_MOD_SHIFT;
+    if ((f & kCGEventFlagMaskSecondaryFn) && (kc == 63 || kc == 179)) m |= SM_MOD_FN;
     return m;
 }
 
-static NSString *keycode_name(int64_t kc) {
+static uint32_t norm_mods_no_fn(CGEventFlags f) {
+    uint32_t m = 0;
+    if (f & kCGEventFlagMaskCommand)   m |= SM_MOD_META;
+    if (f & kCGEventFlagMaskAlternate) m |= SM_MOD_ALT;
+    if (f & kCGEventFlagMaskControl)   m |= SM_MOD_CTRL;
+    if (f & kCGEventFlagMaskShift)     m |= SM_MOD_SHIFT;
+    return m;
+}
+
+static BOOL is_fn_keycode(int64_t kc) {
     switch (kc) {
+        case 122: case 120: case 99: case 118:
+        case 96: case 97: case 98: case 100:
+        case 101: case 109: case 103: case 111:
+        case 105: case 107: case 113: case 106:
+        case 64: case 79: case 80: case 90:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static BOOL is_mod_keycode(int64_t kc) {
+    return kc == 54 || kc == 55 || kc == 56 || kc == 60 ||
+           kc == 58 || kc == 61 || kc == 59 || kc == 62 ||
+           kc == 63 || kc == 179;
+}
+
+static NSString *canonical_key_name(int64_t kc) {
+    switch (kc) {
+        case 58: case 61: return @"Alt";
+        case 55: case 54: return @"Meta";
+        case 59: case 62: return @"Control";
+        case 56: case 60: return @"Shift";
+        case 63: case 179: return @"Fn";
         case 49: return @"Space";
-        case 36: return @"Return";
+        case 36: return @"Enter";
         case 48: return @"Tab";
-        case 53: return @"Esc";
+        case 53: return @"Escape";
+        case 51: return @"Backspace";
+        case 117: return @"Delete";
+        case 115: return @"Home";
+        case 119: return @"End";
+        case 116: return @"PageUp";
+        case 121: return @"PageDown";
+        case 123: return @"ArrowLeft";
+        case 124: return @"ArrowRight";
+        case 125: return @"ArrowDown";
+        case 126: return @"ArrowUp";
         case 122: return @"F1"; case 120: return @"F2"; case 99: return @"F3"; case 118: return @"F4";
         case 96: return @"F5"; case 97: return @"F6"; case 98: return @"F7"; case 100: return @"F8";
         case 101: return @"F9"; case 109: return @"F10"; case 103: return @"F11"; case 111: return @"F12";
         case 105: return @"F13"; case 107: return @"F14"; case 113: return @"F15"; case 106: return @"F16";
-        case 0: return @"A"; case 11: return @"B"; case 8: return @"C"; case 2: return @"D";
-        case 14: return @"E"; case 3: return @"F"; case 5: return @"G"; case 4: return @"H";
-        case 34: return @"I"; case 38: return @"J"; case 40: return @"K"; case 37: return @"L";
-        case 46: return @"M"; case 45: return @"N"; case 31: return @"O"; case 35: return @"P";
-        case 12: return @"Q"; case 15: return @"R"; case 1: return @"S"; case 17: return @"T";
-        case 32: return @"U"; case 9: return @"V"; case 13: return @"W"; case 7: return @"X";
-        case 16: return @"Y"; case 6: return @"Z";
-        case 29: return @"0"; case 18: return @"1"; case 19: return @"2"; case 20: return @"3";
-        case 21: return @"4"; case 23: return @"5"; case 22: return @"6"; case 26: return @"7";
-        case 28: return @"8"; case 25: return @"9";
-        case 50: return @"`"; case 27: return @"-"; case 24: return @"=";
-        case 33: return @"["; case 30: return @"]"; case 42: return @"\\";
-        case 41: return @";"; case 39: return @"'"; case 43: return @","; case 47: return @"."; case 44: return @"/";
+        case 64: return @"F17"; case 79: return @"F18"; case 80: return @"F19"; case 90: return @"F20";
+        case 0: return @"KeyA"; case 11: return @"KeyB"; case 8: return @"KeyC"; case 2: return @"KeyD";
+        case 14: return @"KeyE"; case 3: return @"KeyF"; case 5: return @"KeyG"; case 4: return @"KeyH";
+        case 34: return @"KeyI"; case 38: return @"KeyJ"; case 40: return @"KeyK"; case 37: return @"KeyL";
+        case 46: return @"KeyM"; case 45: return @"KeyN"; case 31: return @"KeyO"; case 35: return @"KeyP";
+        case 12: return @"KeyQ"; case 15: return @"KeyR"; case 1: return @"KeyS"; case 17: return @"KeyT";
+        case 32: return @"KeyU"; case 9: return @"KeyV"; case 13: return @"KeyW"; case 7: return @"KeyX";
+        case 16: return @"KeyY"; case 6: return @"KeyZ";
+        case 29: return @"Digit0"; case 18: return @"Digit1"; case 19: return @"Digit2"; case 20: return @"Digit3";
+        case 21: return @"Digit4"; case 23: return @"Digit5"; case 22: return @"Digit6"; case 26: return @"Digit7";
+        case 28: return @"Digit8"; case 25: return @"Digit9";
+        case 50: return @"Backquote"; case 27: return @"Minus"; case 24: return @"Equal";
+        case 33: return @"BracketLeft"; case 30: return @"BracketRight"; case 42: return @"Backslash";
+        case 41: return @"Semicolon"; case 39: return @"Quote"; case 43: return @"Comma";
+        case 47: return @"Period"; case 44: return @"Slash";
         default: return [NSString stringWithFormat:@"Key%lld", kc];
     }
 }
 
-static NSString *format_custom_label(uint32_t mods, int64_t kc) {
+static NSString *preview_label_for_mods(uint32_t mods, int32_t side) {
     NSMutableString *s = [NSMutableString string];
-    if (mods & 4u) [s appendString:@"⌃"];
-    if (mods & 2u) [s appendString:@"⌥"];
-    if (mods & 8u) [s appendString:@"⇧"];
-    if (mods & 1u) [s appendString:@"⌘"];
-    if (s.length > 0) [s appendString:@" "];
-    [s appendString:keycode_name(kc)];
+    if (mods == SM_MOD_ALT) return side == SM_SIDE_LEFT ? @"Left ⌥" : (side == SM_SIDE_RIGHT ? @"Right ⌥" : @"⌥");
+    if (mods == SM_MOD_META) return side == SM_SIDE_LEFT ? @"Left ⌘" : (side == SM_SIDE_RIGHT ? @"Right ⌘" : @"⌘");
+    if (mods == SM_MOD_CTRL) return side == SM_SIDE_LEFT ? @"Left ⌃" : (side == SM_SIDE_RIGHT ? @"Right ⌃" : @"⌃");
+    if (mods == SM_MOD_SHIFT) return side == SM_SIDE_LEFT ? @"Left ⇧" : (side == SM_SIDE_RIGHT ? @"Right ⇧" : @"⇧");
+    if (mods == SM_MOD_FN) return @"Fn";
+    if (mods & SM_MOD_CTRL) [s appendString:@"⌃"];
+    if (mods & SM_MOD_ALT) [s appendString:@"⌥"];
+    if (mods & SM_MOD_SHIFT) [s appendString:@"⇧"];
+    if (mods & SM_MOD_META) [s appendString:@"⌘"];
+    if (mods & SM_MOD_FN) [s appendString:@"Fn"];
     return s;
 }
 
-static BOOL eval_mod_target(int32_t kind, CGEventFlags flags, int64_t keyCode, BOOL prevDown, BOOL *outOthers) {
+static int32_t mod_side_from_kc(int64_t kc) {
+    if (kc == 58 || kc == 55 || kc == 59 || kc == 56) return SM_SIDE_LEFT;
+    if (kc == 61 || kc == 54 || kc == 62 || kc == 60) return SM_SIDE_RIGHT;
+    return SM_SIDE_EITHER;
+}
+
+static uint32_t mod_bit_for_kc(int64_t kc) {
+    if (kc == 58 || kc == 61) return SM_MOD_ALT;
+    if (kc == 55 || kc == 54) return SM_MOD_META;
+    if (kc == 59 || kc == 62) return SM_MOD_CTRL;
+    if (kc == 56 || kc == 60) return SM_MOD_SHIFT;
+    if (kc == 63 || kc == 179) return SM_MOD_FN;
+    return 0;
+}
+
+static BOOL eval_mod_target(uint32_t modMask, int32_t side, CGEventFlags flags, int64_t keyCode, BOOL prevDown, BOOL *outOthers) {
     uint64_t raw = (uint64_t)flags;
     BOOL hasCmd = (flags & kCGEventFlagMaskCommand) != 0;
     BOOL hasAlt = (flags & kCGEventFlagMaskAlternate) != 0;
     BOOL hasCtrl = (flags & kCGEventFlagMaskControl) != 0;
     BOOL hasShift = (flags & kCGEventFlagMaskShift) != 0;
-    BOOL hasFn = (flags & kCGEventFlagMaskSecondaryFn) != 0;
+    BOOL hasFn = (flags & kCGEventFlagMaskSecondaryFn) != 0 && (keyCode == 63 || keyCode == 179 || (modMask == SM_MOD_FN && prevDown));
+
     BOOL lAlt = (raw & kNxDevLAlt) != 0, rAlt = (raw & kNxDevRAlt) != 0;
     BOOL lCmd = (raw & kNxDevLCmd) != 0, rCmd = (raw & kNxDevRCmd) != 0;
     BOOL lCtrl = (raw & kNxDevLCtrl) != 0, rCtrl = (raw & kNxDevRCtrl) != 0;
     BOOL lSh = (raw & kNxDevLShift) != 0, rSh = (raw & kNxDevRShift) != 0;
-    (void)lSh; (void)rSh;
+
+    // Multi-modifier chord (e.g. Ctrl+Alt)
+    if (modMask != SM_MOD_ALT && modMask != SM_MOD_META && modMask != SM_MOD_CTRL &&
+        modMask != SM_MOD_SHIFT && modMask != SM_MOD_FN) {
+        uint32_t cur = norm_mods_no_fn(flags);
+        BOOL allDown = (cur & modMask) == modMask;
+        BOOL others = (cur & ~modMask) != 0;
+        if (outOthers) *outOthers = others;
+        return allDown;
+    }
 
     BOOL down = NO, others = NO;
-    switch (kind) {
-        case SM_KEY_LEFT_OPT:
-            if (!hasAlt) down = NO;
-            else if (lAlt || rAlt) down = lAlt;
-            else down = (keyCode == 58) ? YES : ((keyCode == 61) ? NO : prevDown);
-            others = hasCmd || hasCtrl || hasShift || (hasAlt && rAlt);
-            break;
-        case SM_KEY_RIGHT_OPT:
-            if (!hasAlt) down = NO;
-            else if (lAlt || rAlt) down = rAlt;
-            else down = (keyCode == 61) ? YES : ((keyCode == 58) ? NO : prevDown);
-            others = hasCmd || hasCtrl || hasShift || (hasAlt && lAlt);
-            break;
-        case SM_KEY_LEFT_CMD:
-            if (!hasCmd) down = NO;
-            else if (lCmd || rCmd) down = lCmd;
-            else down = (keyCode == 55) ? YES : ((keyCode == 54) ? NO : prevDown);
-            others = hasAlt || hasCtrl || hasShift || (hasCmd && rCmd);
-            break;
-        case SM_KEY_RIGHT_CMD:
-            if (!hasCmd) down = NO;
-            else if (lCmd || rCmd) down = rCmd;
-            else down = (keyCode == 54) ? YES : ((keyCode == 55) ? NO : prevDown);
-            others = hasAlt || hasCtrl || hasShift || (hasCmd && lCmd);
-            break;
-        case SM_KEY_LEFT_CTRL:
-            if (!hasCtrl) down = NO;
-            else if (lCtrl || rCtrl) down = lCtrl;
-            else down = (keyCode == 59) ? YES : ((keyCode == 62) ? NO : prevDown);
-            others = hasCmd || hasAlt || hasShift || (hasCtrl && rCtrl);
-            break;
-        case SM_KEY_RIGHT_CTRL:
-            if (!hasCtrl) down = NO;
-            else if (lCtrl || rCtrl) down = rCtrl;
-            else down = (keyCode == 62) ? YES : ((keyCode == 59) ? NO : prevDown);
-            others = hasCmd || hasAlt || hasShift || (hasCtrl && lCtrl);
-            break;
-        case SM_KEY_FN:
-            down = hasFn;
-            others = hasCmd || hasAlt || hasCtrl || hasShift;
-            break;
-        default:
-            break;
+    if (modMask == SM_MOD_ALT) {
+        if (!hasAlt) down = NO;
+        else if (side == SM_SIDE_EITHER) down = YES;
+        else if (lAlt || rAlt) down = (side == SM_SIDE_LEFT) ? lAlt : rAlt;
+        else down = (keyCode == (side == SM_SIDE_LEFT ? 58 : 61)) ? YES : ((keyCode == (side == SM_SIDE_LEFT ? 61 : 58)) ? NO : prevDown);
+        others = hasCmd || hasCtrl || hasShift || (side == SM_SIDE_LEFT && rAlt) || (side == SM_SIDE_RIGHT && lAlt);
+    } else if (modMask == SM_MOD_META) {
+        if (!hasCmd) down = NO;
+        else if (side == SM_SIDE_EITHER) down = YES;
+        else if (lCmd || rCmd) down = (side == SM_SIDE_LEFT) ? lCmd : rCmd;
+        else down = (keyCode == (side == SM_SIDE_LEFT ? 55 : 54)) ? YES : ((keyCode == (side == SM_SIDE_LEFT ? 54 : 55)) ? NO : prevDown);
+        others = hasAlt || hasCtrl || hasShift || (side == SM_SIDE_LEFT && rCmd) || (side == SM_SIDE_RIGHT && lCmd);
+    } else if (modMask == SM_MOD_CTRL) {
+        if (!hasCtrl) down = NO;
+        else if (side == SM_SIDE_EITHER) down = YES;
+        else if (lCtrl || rCtrl) down = (side == SM_SIDE_LEFT) ? lCtrl : rCtrl;
+        else down = (keyCode == (side == SM_SIDE_LEFT ? 59 : 62)) ? YES : ((keyCode == (side == SM_SIDE_LEFT ? 62 : 59)) ? NO : prevDown);
+        others = hasCmd || hasAlt || hasShift || (side == SM_SIDE_LEFT && rCtrl) || (side == SM_SIDE_RIGHT && lCtrl);
+    } else if (modMask == SM_MOD_SHIFT) {
+        if (!hasShift) down = NO;
+        else if (side == SM_SIDE_EITHER) down = YES;
+        else if (lSh || rSh) down = (side == SM_SIDE_LEFT) ? lSh : rSh;
+        else down = (keyCode == (side == SM_SIDE_LEFT ? 56 : 60)) ? YES : ((keyCode == (side == SM_SIDE_LEFT ? 60 : 56)) ? NO : prevDown);
+        others = hasCmd || hasAlt || hasCtrl || (side == SM_SIDE_LEFT && rSh) || (side == SM_SIDE_RIGHT && lSh);
+    } else if (modMask == SM_MOD_FN) {
+        down = hasFn;
+        others = hasCmd || hasAlt || hasCtrl || hasShift;
     }
     if (outOthers) *outOthers = others;
     return down;
+}
+
+static BOOL is_blocked_os_chord(int64_t kc, uint32_t mods) {
+    // Critical macOS chords that should never be captured as trigger
+    if (mods == SM_MOD_META && (kc == 12 || kc == 48)) return YES; // Cmd+Q, Cmd+Tab
+    if (mods == (SM_MOD_META | SM_MOD_ALT) && kc == 53) return YES; // Cmd+Opt+Esc
+    if (mods == (SM_MOD_META | SM_MOD_CTRL) && kc == 12) return YES; // Ctrl+Cmd+Q
+    return NO;
+}
+
+static void schedule_grace_down(uint64_t gen) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.045 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        BOOL fire = NO;
+        pthread_mutex_lock(&g_hk_mu);
+        if (g_grace_pending_gen == gen && g_hk_state == SM_HK_HOLD_ACTIVE && !g_down_dispatched) {
+            g_grace_pending_gen = 0;
+            g_down_dispatched = YES;
+            fire = YES;
+        }
+        pthread_mutex_unlock(&g_hk_mu);
+        if (fire) push_event(SM_EV_TRIGGER_DOWN, gen, 0, NULL);
+    });
 }
 
 static CGEventRef sm_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
@@ -1956,14 +2596,16 @@ static CGEventRef sm_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEve
         uint64_t cancelGen = 0;
         BOOL needCancel = NO;
         pthread_mutex_lock(&g_hk_mu);
-        if (g_trig_down || g_dtap_active) {
+        if ((g_hk_state == SM_HK_HOLD_ACTIVE || g_hk_state == SM_HK_LOCKED) && g_down_dispatched) {
             needCancel = YES;
             cancelGen = g_key_gen;
         }
-        g_trig_down = NO;
-        g_trig_cancelled = NO;
-        g_dtap_active = NO;
-        g_last_tap_up_ms = 0;
+        g_hk_state = SM_HK_IDLE;
+        g_trig_down_phys = NO;
+        g_lock_key_still_down = NO;
+        g_grace_pending_gen = 0;
+        g_down_dispatched = NO;
+        g_last_quick_tap_up_ms = 0;
         pthread_mutex_unlock(&g_hk_mu);
         if (needCancel) push_event(SM_EV_TRIGGER_CANCEL, cancelGen, 0, NULL);
         return event;
@@ -1971,124 +2613,261 @@ static CGEventRef sm_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEve
 
     pthread_mutex_lock(&g_hk_mu);
     BOOL capturing = g_capturing;
-    int32_t hkKind = g_hk_kind;
-    int32_t hkKc = g_hk_keycode;
-    uint32_t hkMods = g_hk_mods;
-    int32_t hkMode = g_hk_mode;
+    int32_t capTarget = g_capture_target;
+    int32_t trigKind = g_trig_kind;
+    int32_t trigKc = g_trig_kc;
+    uint32_t trigMods = g_trig_mods;
+    int32_t trigSide = g_trig_side;
+    int32_t trigMode = g_trig_mode;
+    uint32_t dtapMs = g_dtap_ms;
+    int32_t cancelKind = g_cancel_kind;
+    int32_t cancelKc = g_cancel_kc;
+    uint32_t cancelMods = g_cancel_mods;
     pthread_mutex_unlock(&g_hk_mu);
 
-    // Live shortcut recorder in Settings
+    // Unified Tactile Keycap Recorder (bare modifiers + chords + F1-F20)
     if (capturing) {
+        if (type == kCGEventFlagsChanged) {
+            int64_t kc = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+            uint32_t curMods = norm_mods_no_fn(CGEventGetFlags(event));
+            if (CGEventGetFlags(event) & kCGEventFlagMaskSecondaryFn) {
+                if (kc == 63 || kc == 179) curMods |= SM_MOD_FN;
+            }
+            BOOL commitMod = NO;
+            uint32_t peakMods = 0;
+            int32_t peakKc = -1, peakSide = SM_SIDE_EITHER;
+            NSString *previewStr = nil;
+
+            pthread_mutex_lock(&g_hk_mu);
+            if (curMods != 0) {
+                uint32_t bit = mod_bit_for_kc(kc);
+                if (g_cap_peak_mods == 0 && bit != 0) {
+                    g_cap_peak_mod_kc = (int32_t)kc;
+                    g_cap_peak_side = mod_side_from_kc(kc);
+                }
+                g_cap_peak_mods |= curMods;
+                previewStr = preview_label_for_mods(curMods, mod_side_from_kc(kc));
+            } else if (g_cap_peak_mods != 0) {
+                if (!g_cap_saw_key) {
+                    commitMod = YES;
+                    peakMods = g_cap_peak_mods;
+                    peakKc = g_cap_peak_mod_kc;
+                    peakSide = g_cap_peak_side;
+                }
+                g_capturing = NO;
+                g_cap_saw_key = NO;
+                g_cap_peak_mods = 0;
+                g_cap_peak_mod_kc = -1;
+                g_cap_peak_side = SM_SIDE_EITHER;
+            }
+            pthread_mutex_unlock(&g_hk_mu);
+
+            if (previewStr && previewStr.length > 0) {
+                push_event(SM_EV_KEY_CAPTURE_PREVIEW, 0, capTarget, previewStr.UTF8String);
+            }
+            if (commitMod) {
+                // Reject modifier-only as cancel if single mod == trigger
+                if (capTarget == SM_CAPTURE_CANCEL && trigKind == SM_BIND_MODIFIER && trigMods == peakMods) {
+                    pthread_mutex_lock(&g_hk_mu); g_capturing = YES; pthread_mutex_unlock(&g_hk_mu);
+                    push_event(SM_EV_KEY_CAPTURE_REJECTED, 0, capTarget, "Cancel key cannot match Trigger");
+                    return event;
+                }
+                BOOL singleMod = (peakMods == SM_MOD_ALT || peakMods == SM_MOD_META ||
+                                  peakMods == SM_MOD_CTRL || peakMods == SM_MOD_SHIFT || peakMods == SM_MOD_FN);
+                int32_t side = singleMod ? peakSide : SM_SIDE_EITHER;
+                NSString *cname = singleMod ? canonical_key_name(peakKc) : preview_label_for_mods(peakMods, SM_SIDE_EITHER);
+                int32_t packed = ((capTarget & 0xF) << 28) | ((SM_BIND_MODIFIER & 0xF) << 24) |
+                                 ((side & 0xF) << 20) | ((peakKc >= 0 ? peakKc : 0) & 0xFFFF);
+                push_event(SM_EV_KEY_CAPTURED, (uint64_t)peakMods, packed, cname.UTF8String);
+            }
+            return event;
+        }
         if (type == kCGEventKeyDown) {
             int64_t kc = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-            int64_t isRep = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat);
-            if (isRep != 0) return NULL;
-            if (kc == 53) { // Escape cancels capture
-                pthread_mutex_lock(&g_hk_mu); g_capturing = NO; pthread_mutex_unlock(&g_hk_mu);
+            if (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0) return NULL;
+            uint32_t mods = norm_mods_no_fn(CGEventGetFlags(event));
+
+            if (kc == 53 && mods == 0 && capTarget == SM_CAPTURE_TRIGGER) {
+                pthread_mutex_lock(&g_hk_mu);
+                g_capturing = NO; g_cap_saw_key = NO; g_cap_peak_mods = 0;
+                pthread_mutex_unlock(&g_hk_mu);
                 push_event(SM_EV_KEY_CAPTURED, 0, -1, "");
                 return NULL;
             }
-            uint32_t mods = norm_mods(CGEventGetFlags(event));
-            if (mods == 0 && !is_fn_keycode(kc)) {
+            if (mods == 0 && !is_fn_keycode(kc) && !(capTarget == SM_CAPTURE_CANCEL && kc == 53)) {
+                push_event(SM_EV_KEY_CAPTURE_REJECTED, 0, capTarget, "Use a modifier, F1-F20, or key chord");
                 return NULL;
             }
-            NSString *lbl = format_custom_label(mods, kc);
-            pthread_mutex_lock(&g_hk_mu); g_capturing = NO; pthread_mutex_unlock(&g_hk_mu);
-            int32_t packed = SM_KEY_CUSTOM | (((int32_t)kc & 0xFFFF) << 8);
-            push_event(SM_EV_KEY_CAPTURED, (uint64_t)mods, packed, lbl.UTF8String);
+            if (capTarget == SM_CAPTURE_TRIGGER && is_blocked_os_chord(kc, mods)) {
+                push_event(SM_EV_KEY_CAPTURE_REJECTED, 0, capTarget, "Reserved system shortcut");
+                return NULL;
+            }
+            if (capTarget == SM_CAPTURE_TRIGGER && cancelKind == SM_BIND_KEY && kc == cancelKc && mods == cancelMods) {
+                push_event(SM_EV_KEY_CAPTURE_REJECTED, 0, capTarget, "Conflicts with Cancel key");
+                return NULL;
+            }
+            if (capTarget == SM_CAPTURE_CANCEL && trigKind == SM_BIND_KEY && kc == trigKc && mods == trigMods) {
+                push_event(SM_EV_KEY_CAPTURE_REJECTED, 0, capTarget, "Conflicts with Trigger shortcut");
+                return NULL;
+            }
+            pthread_mutex_lock(&g_hk_mu);
+            g_cap_saw_key = YES;
+            g_capturing = NO;
+            g_cap_peak_mods = 0;
+            pthread_mutex_unlock(&g_hk_mu);
+            NSString *cname = canonical_key_name(kc);
+            int32_t packed = ((capTarget & 0xF) << 28) | ((SM_BIND_KEY & 0xF) << 24) |
+                             ((SM_SIDE_EITHER & 0xF) << 20) | ((int32_t)kc & 0xFFFF);
+            push_event(SM_EV_KEY_CAPTURED, (uint64_t)mods, packed, cname.UTF8String);
             return NULL;
         }
         return event;
     }
 
-    // Custom key+modifiers trigger
-    if (hkKind == SM_KEY_CUSTOM && hkKc >= 0) {
+    // Cancel key interception (active in BOTH HOLD_ACTIVE and LOCKED!)
+    if (type == kCGEventKeyDown && cancelKind == SM_BIND_KEY && cancelKc >= 0) {
+        int64_t kc = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+        uint32_t mods = norm_mods_no_fn(CGEventGetFlags(event));
+        if (kc == cancelKc && mods == cancelMods) {
+            BOOL emitCancel = NO, swallow = NO;
+            uint64_t gen = 0;
+            pthread_mutex_lock(&g_hk_mu);
+            if (g_hk_state == SM_HK_HOLD_ACTIVE || g_hk_state == SM_HK_LOCKED) {
+                emitCancel = g_down_dispatched;
+                gen = g_key_gen;
+                g_grace_pending_gen = 0;
+                g_down_dispatched = NO;
+                g_last_quick_tap_up_ms = 0;
+                g_hk_state = g_trig_down_phys ? SM_HK_HOLD_SNAPPED : SM_HK_IDLE;
+                g_lock_key_still_down = NO;
+                swallow = g_tap_active;
+            }
+            pthread_mutex_unlock(&g_hk_mu);
+            if (emitCancel) push_event(SM_EV_TRIGGER_CANCEL, gen, 0, NULL);
+            if (swallow) return NULL;
+        }
+    }
+
+    // Branch 1: Key / Chord Trigger (including F1-F20)
+    if (trigKind == SM_BIND_KEY && trigKc >= 0) {
         if (type == kCGEventKeyDown) {
             int64_t kc = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
             int64_t isRep = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat);
-            uint32_t mods = norm_mods(CGEventGetFlags(event));
+            uint32_t mods = norm_mods_no_fn(CGEventGetFlags(event));
 
             BOOL emitDown = NO, emitUp = NO, emitCancel = NO, swallow = NO;
+            int32_t downArg = 0;
             uint64_t gen = 0;
+            uint64_t now = sm_uptime_ms();
 
             pthread_mutex_lock(&g_hk_mu);
-            if (kc == 53 && g_dtap_active) {
-                g_dtap_active = NO;
-                g_last_tap_up_ms = 0;
-                emitCancel = YES;
-                gen = g_key_gen;
-                swallow = YES;
-            } else if (kc == hkKc && mods == hkMods) {
+            if (kc == trigKc && isRep != 0 && (g_hk_state == SM_HK_HOLD_ACTIVE || g_hk_state == SM_HK_HOLD_SNAPPED)) {
+                // Swallow chord autorepeats even if modifier released before main key
                 swallow = g_tap_active;
+                pthread_mutex_unlock(&g_hk_mu);
+                return swallow ? NULL : event;
+            }
+            if (kc == trigKc && mods == trigMods) {
+                swallow = g_tap_active;
+                g_trig_down_phys = YES;
                 if (isRep == 0) {
-                    if (hkMode == SM_MODE_DOUBLE_TAP) {
-                        if (g_dtap_active) {
-                            g_dtap_active = NO;
-                            g_last_tap_up_ms = 0;
-                            emitUp = YES;
-                            gen = g_key_gen;
-                        } else {
-                            uint64_t now = sm_uptime_ms();
-                            if (g_last_tap_up_ms > 0 && (now - g_last_tap_up_ms) <= 320ULL) {
-                                g_dtap_active = YES;
-                                g_last_tap_up_ms = 0;
-                                g_key_gen++;
-                                emitDown = YES;
-                                gen = g_key_gen;
+                    if (trigMode == SM_MODE_TAP) {
+                        if (g_hk_state == SM_HK_LOCKED) {
+                            emitUp = YES; gen = g_key_gen; g_down_dispatched = NO;
+                            g_hk_state = SM_HK_HOLD_SNAPPED;
+                        } else if (g_hk_state == SM_HK_IDLE) {
+                            g_key_gen++; gen = g_key_gen;
+                            g_hk_state = SM_HK_LOCKED; g_lock_key_still_down = YES;
+                            g_down_dispatched = YES; emitDown = YES; downArg = 1;
+                        }
+                    } else if (trigMode == SM_MODE_DOUBLE_TAP) {
+                        if (g_hk_state == SM_HK_LOCKED) {
+                            emitUp = YES; gen = g_key_gen; g_down_dispatched = NO;
+                            g_hk_state = SM_HK_HOLD_SNAPPED; g_last_quick_tap_up_ms = 0;
+                        } else if (g_hk_state == SM_HK_IDLE) {
+                            if (g_last_quick_tap_up_ms > 0 && (now - g_last_quick_tap_up_ms) <= dtapMs) {
+                                g_last_quick_tap_up_ms = 0;
+                                g_key_gen++; gen = g_key_gen;
+                                g_hk_state = SM_HK_LOCKED; g_lock_key_still_down = YES;
+                                g_down_dispatched = YES; emitDown = YES; downArg = 1;
                             } else {
-                                g_trig_down = YES;
-                                g_trig_cancelled = NO;
+                                g_hold_down_ms = now;
+                                g_hk_state = SM_HK_HOLD_ACTIVE;
+                                g_down_dispatched = NO;
                             }
                         }
-                    } else if (!g_trig_down) {
-                        g_trig_down = YES;
-                        g_trig_cancelled = NO;
-                        g_key_gen++;
-                        emitDown = YES;
-                        gen = g_key_gen;
+                    } else if (trigMode == SM_MODE_HOLD_OR_2X) {
+                        if (g_hk_state == SM_HK_LOCKED && !g_lock_key_still_down) {
+                            emitUp = YES; gen = g_key_gen; g_down_dispatched = NO;
+                            g_hk_state = SM_HK_HOLD_SNAPPED; g_last_quick_tap_up_ms = 0;
+                        } else if (g_hk_state == SM_HK_IDLE) {
+                            if (g_last_quick_tap_up_ms > 0 && (now - g_last_quick_tap_up_ms) <= dtapMs) {
+                                g_last_quick_tap_up_ms = 0;
+                                g_key_gen++; gen = g_key_gen;
+                                g_hk_state = SM_HK_LOCKED; g_lock_key_still_down = YES;
+                                g_down_dispatched = YES; emitDown = YES; downArg = 1;
+                            } else {
+                                g_key_gen++; gen = g_key_gen;
+                                g_hold_down_ms = now;
+                                g_hk_state = SM_HK_HOLD_ACTIVE;
+                                g_down_dispatched = YES; emitDown = YES;
+                            }
+                        }
+                    } else { // SM_MODE_HOLD
+                        if (g_hk_state == SM_HK_IDLE) {
+                            g_key_gen++; gen = g_key_gen;
+                            g_hold_down_ms = now;
+                            g_hk_state = SM_HK_HOLD_ACTIVE;
+                            g_down_dispatched = YES; emitDown = YES;
+                        }
                     }
                 }
-            } else if (g_trig_down && !g_trig_cancelled) {
-                g_trig_cancelled = YES;
-                g_last_tap_up_ms = 0;
-                if (hkMode == SM_MODE_HOLD) {
-                    emitCancel = YES;
-                    gen = g_key_gen;
-                }
+            } else if (g_hk_state == SM_HK_HOLD_ACTIVE && isRep == 0) {
+                emitCancel = g_down_dispatched;
+                gen = g_key_gen;
+                g_down_dispatched = NO;
+                g_last_quick_tap_up_ms = 0;
+                g_hk_state = SM_HK_SUPPRESSED;
             }
             pthread_mutex_unlock(&g_hk_mu);
 
             if (emitCancel) push_event(SM_EV_TRIGGER_CANCEL, gen, 0, NULL);
-            if (emitDown) push_event(SM_EV_TRIGGER_DOWN, gen, 0, NULL);
+            if (emitDown) push_event(SM_EV_TRIGGER_DOWN, gen, downArg, NULL);
             if (emitUp) push_event(SM_EV_TRIGGER_UP, gen, 0, NULL);
             return swallow ? NULL : event;
         } else if (type == kCGEventKeyUp) {
             int64_t kc = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-            if (kc == hkKc) {
-                BOOL emitUp = NO, swallow = NO;
+            if (kc == trigKc) {
+                BOOL emitUp = NO, emitCancel = NO, swallow = NO;
                 uint64_t gen = 0;
+                uint64_t now = sm_uptime_ms();
                 pthread_mutex_lock(&g_hk_mu);
-                if (hkMode == SM_MODE_DOUBLE_TAP) {
-                    if (g_trig_down) {
-                        g_trig_down = NO;
-                        if (!g_trig_cancelled && !g_dtap_active) {
-                            g_last_tap_up_ms = sm_uptime_ms();
-                        } else {
-                            g_last_tap_up_ms = 0;
-                        }
-                        g_trig_cancelled = NO;
-                    }
-                } else if (g_trig_down) {
-                    BOOL wasCancel = g_trig_cancelled;
-                    g_trig_down = NO;
-                    g_trig_cancelled = NO;
-                    if (!wasCancel) {
+                g_trig_down_phys = NO;
+                if (g_hk_state == SM_HK_LOCKED) {
+                    g_lock_key_still_down = NO;
+                    swallow = g_tap_active;
+                } else if (g_hk_state == SM_HK_HOLD_ACTIVE) {
+                    uint64_t held = now >= g_hold_down_ms ? now - g_hold_down_ms : 0;
+                    gen = g_key_gen;
+                    if (trigMode == SM_MODE_DOUBLE_TAP) {
+                        g_last_quick_tap_up_ms = now;
+                    } else if (trigMode == SM_MODE_HOLD_OR_2X && held <= 220ULL) {
+                        emitCancel = g_down_dispatched;
+                        g_last_quick_tap_up_ms = now;
+                    } else if (g_down_dispatched) {
                         emitUp = YES;
-                        gen = g_key_gen;
+                        g_last_quick_tap_up_ms = 0;
                     }
+                    g_down_dispatched = NO;
+                    g_hk_state = SM_HK_IDLE;
+                    swallow = g_tap_active;
+                } else if (g_hk_state == SM_HK_HOLD_SNAPPED || g_hk_state == SM_HK_SUPPRESSED) {
+                    g_hk_state = SM_HK_IDLE;
+                    g_last_quick_tap_up_ms = 0;
                     swallow = g_tap_active;
                 }
                 pthread_mutex_unlock(&g_hk_mu);
+                if (emitCancel) push_event(SM_EV_TRIGGER_CANCEL, gen, 0, NULL);
                 if (emitUp) push_event(SM_EV_TRIGGER_UP, gen, 0, NULL);
                 return swallow ? NULL : event;
             }
@@ -2096,101 +2875,131 @@ static CGEventRef sm_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEve
         return event;
     }
 
-    // Modifier-key triggers
+    // Branch 2: Modifier-key Trigger (with 45ms bare-modifier chord grace!)
     if (type == kCGEventKeyDown) {
-        int64_t kc = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-        BOOL emitCancel = NO, swallow = NO;
+        BOOL emitCancel = NO;
         uint64_t gen = 0;
         pthread_mutex_lock(&g_hk_mu);
-        if (kc == 53 && g_dtap_active) {
-            g_dtap_active = NO;
-            g_last_tap_up_ms = 0;
-            emitCancel = YES;
-            gen = g_key_gen;
-            swallow = g_tap_active;
-        } else if (g_trig_down && !g_trig_cancelled) {
-            g_trig_cancelled = YES;
-            g_last_tap_up_ms = 0;
-            if (hkMode == SM_MODE_HOLD) {
-                emitCancel = YES;
-                gen = g_key_gen;
-            }
+        if (g_hk_state == SM_HK_HOLD_ACTIVE) {
+            if (g_down_dispatched) { emitCancel = YES; gen = g_key_gen; }
+            g_grace_pending_gen = 0;
+            g_down_dispatched = NO;
+            g_last_quick_tap_up_ms = 0;
+            g_hk_state = SM_HK_SUPPRESSED;
         }
         pthread_mutex_unlock(&g_hk_mu);
         if (emitCancel) push_event(SM_EV_TRIGGER_CANCEL, gen, 0, NULL);
-        return swallow ? NULL : event;
+        return event;
     }
     if (type == kCGEventFlagsChanged) {
         CGEventFlags flags = CGEventGetFlags(event);
         int64_t kc = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-        BOOL emitDown = NO, emitUp = NO, emitCancel = NO;
+        BOOL emitDown = NO, emitUp = NO, emitCancel = NO, startGrace = NO;
+        int32_t downArg = 0;
         uint64_t gen = 0;
+        uint64_t now = sm_uptime_ms();
 
         pthread_mutex_lock(&g_hk_mu);
         BOOL others = NO;
-        BOOL down = eval_mod_target(hkKind, flags, kc, g_trig_down, &others);
+        BOOL down = eval_mod_target(trigMods, trigSide, flags, kc, g_trig_down_phys, &others);
 
-        if (hkMode == SM_MODE_DOUBLE_TAP) {
-            if (down && !g_trig_down && !others) {
-                g_trig_down = YES;
-                g_trig_cancelled = NO;
-                if (g_dtap_active) {
-                    g_dtap_active = NO;
-                    g_last_tap_up_ms = 0;
-                    emitUp = YES;
-                    gen = g_key_gen;
-                } else {
-                    uint64_t now = sm_uptime_ms();
-                    if (g_last_tap_up_ms > 0 && (now - g_last_tap_up_ms) <= 320ULL) {
-                        g_dtap_active = YES;
-                        g_last_tap_up_ms = 0;
-                        g_key_gen++;
-                        emitDown = YES;
-                        gen = g_key_gen;
+        if (down && !g_trig_down_phys) {
+            g_trig_down_phys = YES;
+            if (!others) {
+                if (trigMode == SM_MODE_TAP) {
+                    if (g_hk_state == SM_HK_LOCKED) {
+                        emitUp = YES; gen = g_key_gen; g_down_dispatched = NO;
+                        g_hk_state = SM_HK_HOLD_SNAPPED;
+                    } else if (g_hk_state == SM_HK_IDLE) {
+                        g_key_gen++; gen = g_key_gen;
+                        g_hk_state = SM_HK_LOCKED; g_lock_key_still_down = YES;
+                        g_down_dispatched = YES; emitDown = YES; downArg = 1;
+                    }
+                } else if (trigMode == SM_MODE_DOUBLE_TAP) {
+                    if (g_hk_state == SM_HK_LOCKED) {
+                        emitUp = YES; gen = g_key_gen; g_down_dispatched = NO;
+                        g_hk_state = SM_HK_HOLD_SNAPPED; g_last_quick_tap_up_ms = 0;
+                    } else if (g_hk_state == SM_HK_IDLE) {
+                        if (g_last_quick_tap_up_ms > 0 && (now - g_last_quick_tap_up_ms) <= dtapMs) {
+                            g_last_quick_tap_up_ms = 0;
+                            g_key_gen++; gen = g_key_gen;
+                            g_hk_state = SM_HK_LOCKED; g_lock_key_still_down = YES;
+                            g_down_dispatched = YES; emitDown = YES; downArg = 1;
+                        } else {
+                            g_hold_down_ms = now;
+                            g_hk_state = SM_HK_HOLD_ACTIVE;
+                            g_down_dispatched = NO;
+                        }
+                    }
+                } else if (trigMode == SM_MODE_HOLD_OR_2X) {
+                    if (g_hk_state == SM_HK_LOCKED && !g_lock_key_still_down) {
+                        emitUp = YES; gen = g_key_gen; g_down_dispatched = NO;
+                        g_hk_state = SM_HK_HOLD_SNAPPED; g_last_quick_tap_up_ms = 0;
+                    } else if (g_hk_state == SM_HK_IDLE) {
+                        if (g_last_quick_tap_up_ms > 0 && (now - g_last_quick_tap_up_ms) <= dtapMs) {
+                            g_last_quick_tap_up_ms = 0;
+                            g_key_gen++; gen = g_key_gen;
+                            g_hk_state = SM_HK_LOCKED; g_lock_key_still_down = YES;
+                            g_down_dispatched = YES; emitDown = YES; downArg = 1;
+                        } else {
+                            g_key_gen++; gen = g_key_gen;
+                            g_hold_down_ms = now;
+                            g_hk_state = SM_HK_HOLD_ACTIVE;
+                            g_down_dispatched = NO;
+                            g_grace_pending_gen = gen;
+                            startGrace = YES;
+                        }
+                    }
+                } else { // SM_MODE_HOLD
+                    if (g_hk_state == SM_HK_IDLE) {
+                        g_key_gen++; gen = g_key_gen;
+                        g_hold_down_ms = now;
+                        g_hk_state = SM_HK_HOLD_ACTIVE;
+                        g_down_dispatched = NO;
+                        g_grace_pending_gen = gen;
+                        startGrace = YES;
                     }
                 }
-            } else if (down && g_trig_down && others) {
-                g_trig_cancelled = YES;
-                g_last_tap_up_ms = 0;
-            } else if (!down && g_trig_down) {
-                g_trig_down = NO;
-                if (!g_trig_cancelled && !g_dtap_active) {
-                    g_last_tap_up_ms = sm_uptime_ms();
-                } else {
-                    g_last_tap_up_ms = 0;
-                }
-                g_trig_cancelled = NO;
+            } else {
+                g_hk_state = SM_HK_SUPPRESSED;
             }
-        } else {
-            // Hold mode
-            if (down && !g_trig_down) {
-                if (!others) {
-                    g_trig_down = YES;
-                    g_trig_cancelled = NO;
-                    g_key_gen++;
-                    emitDown = YES;
-                    gen = g_key_gen;
-                }
-            } else if (down && g_trig_down) {
-                if (others && !g_trig_cancelled) {
-                    g_trig_cancelled = YES;
-                    emitCancel = YES;
-                    gen = g_key_gen;
-                }
-            } else if (!down && g_trig_down) {
-                BOOL wasCancelled = g_trig_cancelled;
-                g_trig_down = NO;
-                g_trig_cancelled = NO;
-                if (!wasCancelled) {
+        } else if (down && g_trig_down_phys && others) {
+            if (g_hk_state == SM_HK_HOLD_ACTIVE) {
+                if (g_down_dispatched) { emitCancel = YES; gen = g_key_gen; }
+                g_grace_pending_gen = 0;
+                g_down_dispatched = NO;
+                g_last_quick_tap_up_ms = 0;
+                g_hk_state = SM_HK_SUPPRESSED;
+            }
+        } else if (!down && g_trig_down_phys) {
+            g_trig_down_phys = NO;
+            if (g_hk_state == SM_HK_LOCKED) {
+                g_lock_key_still_down = NO;
+            } else if (g_hk_state == SM_HK_HOLD_ACTIVE) {
+                uint64_t held = now >= g_hold_down_ms ? now - g_hold_down_ms : 0;
+                gen = g_key_gen;
+                g_grace_pending_gen = 0;
+                if (trigMode == SM_MODE_DOUBLE_TAP) {
+                    g_last_quick_tap_up_ms = now;
+                } else if (trigMode == SM_MODE_HOLD_OR_2X && held <= 220ULL) {
+                    if (g_down_dispatched) emitCancel = YES;
+                    g_last_quick_tap_up_ms = now;
+                } else if (g_down_dispatched) {
                     emitUp = YES;
-                    gen = g_key_gen;
+                    g_last_quick_tap_up_ms = 0;
                 }
+                g_down_dispatched = NO;
+                g_hk_state = SM_HK_IDLE;
+            } else if (g_hk_state == SM_HK_HOLD_SNAPPED || g_hk_state == SM_HK_SUPPRESSED) {
+                g_hk_state = SM_HK_IDLE;
+                g_last_quick_tap_up_ms = 0;
             }
         }
         pthread_mutex_unlock(&g_hk_mu);
 
+        if (startGrace) schedule_grace_down(gen);
         if (emitCancel) push_event(SM_EV_TRIGGER_CANCEL, gen, 0, NULL);
-        if (emitDown) push_event(SM_EV_TRIGGER_DOWN, gen, 0, NULL);
+        if (emitDown) push_event(SM_EV_TRIGGER_DOWN, gen, downArg, NULL);
         if (emitUp) push_event(SM_EV_TRIGGER_UP, gen, 0, NULL);
     }
     return event;
@@ -2199,45 +3008,68 @@ static CGEventRef sm_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEve
 void sm_host_session_done(uint64_t gen) {
     pthread_mutex_lock(&g_hk_mu);
     if (gen == 0 || g_key_gen == gen) {
-        g_dtap_active = NO;
-        g_last_tap_up_ms = 0;
+        g_grace_pending_gen = 0;
+        g_down_dispatched = NO;
+        g_last_quick_tap_up_ms = 0;
+        if (g_hk_state == SM_HK_HOLD_ACTIVE) {
+            g_hk_state = g_trig_down_phys ? SM_HK_HOLD_SNAPPED : SM_HK_IDLE;
+        } else if (g_hk_state == SM_HK_LOCKED) {
+            g_hk_state = g_lock_key_still_down ? SM_HK_HOLD_SNAPPED : SM_HK_IDLE;
+            g_lock_key_still_down = NO;
+        }
     }
     pthread_mutex_unlock(&g_hk_mu);
 }
 
-void sm_host_set_hotkey(int32_t kind, int32_t keycode, uint32_t mods, int32_t mode) {
+void sm_host_set_keybinds(int32_t trig_kind, int32_t trig_kc, uint32_t trig_mods,
+                          int32_t trig_side, int32_t trig_mode, uint32_t dtap_ms,
+                          int32_t cancel_kind, int32_t cancel_kc, uint32_t cancel_mods) {
     BOOL needCancel = NO;
     uint64_t cancelGen = 0;
     pthread_mutex_lock(&g_hk_mu);
-    if (g_trig_down || g_dtap_active) {
+    if ((g_hk_state == SM_HK_HOLD_ACTIVE || g_hk_state == SM_HK_LOCKED) && g_down_dispatched) {
         needCancel = YES;
         cancelGen = g_key_gen;
     }
-    g_hk_kind = kind;
-    g_hk_keycode = keycode;
-    g_hk_mods = mods;
-    g_hk_mode = (mode == SM_MODE_DOUBLE_TAP) ? SM_MODE_DOUBLE_TAP : SM_MODE_HOLD;
-    g_trig_down = NO;
-    g_trig_cancelled = NO;
-    g_dtap_active = NO;
-    g_last_tap_up_ms = 0;
+    g_trig_kind = trig_kind;
+    g_trig_kc = trig_kc;
+    g_trig_mods = trig_mods;
+    g_trig_side = trig_side;
+    g_trig_mode = (trig_mode >= 0 && trig_mode <= 3) ? trig_mode : SM_MODE_HOLD_OR_2X;
+    g_dtap_ms = (dtap_ms >= 150 && dtap_ms <= 600) ? dtap_ms : 300;
+    g_cancel_kind = cancel_kind;
+    g_cancel_kc = cancel_kc;
+    g_cancel_mods = cancel_mods;
+    g_hk_state = SM_HK_IDLE;
+    g_trig_down_phys = NO;
+    g_lock_key_still_down = NO;
+    g_grace_pending_gen = 0;
+    g_down_dispatched = NO;
+    g_last_quick_tap_up_ms = 0;
     pthread_mutex_unlock(&g_hk_mu);
     if (needCancel) push_event(SM_EV_TRIGGER_CANCEL, cancelGen, 0, NULL);
 }
 
-void sm_host_begin_key_capture(void) {
+void sm_host_begin_key_capture_target(int32_t target) {
     BOOL needCancel = NO;
     uint64_t cancelGen = 0;
     pthread_mutex_lock(&g_hk_mu);
-    if (g_trig_down || g_dtap_active) {
+    if ((g_hk_state == SM_HK_HOLD_ACTIVE || g_hk_state == SM_HK_LOCKED) && g_down_dispatched) {
         needCancel = YES;
         cancelGen = g_key_gen;
     }
     g_capturing = YES;
-    g_trig_down = NO;
-    g_trig_cancelled = NO;
-    g_dtap_active = NO;
-    g_last_tap_up_ms = 0;
+    g_capture_target = target;
+    g_cap_saw_key = NO;
+    g_cap_peak_mods = 0;
+    g_cap_peak_mod_kc = -1;
+    g_cap_peak_side = SM_SIDE_EITHER;
+    g_hk_state = SM_HK_IDLE;
+    g_trig_down_phys = NO;
+    g_lock_key_still_down = NO;
+    g_grace_pending_gen = 0;
+    g_down_dispatched = NO;
+    g_last_quick_tap_up_ms = 0;
     pthread_mutex_unlock(&g_hk_mu);
     if (needCancel) push_event(SM_EV_TRIGGER_CANCEL, cancelGen, 0, NULL);
 }
@@ -2245,6 +3077,8 @@ void sm_host_begin_key_capture(void) {
 void sm_host_cancel_key_capture(void) {
     pthread_mutex_lock(&g_hk_mu);
     g_capturing = NO;
+    g_cap_saw_key = NO;
+    g_cap_peak_mods = 0;
     pthread_mutex_unlock(&g_hk_mu);
 }
 
@@ -2260,10 +3094,12 @@ static void stop_tap(void) {
     g_tap_rl = NULL;
     g_tap_active = NO;
     pthread_mutex_lock(&g_hk_mu);
-    g_trig_down = NO;
-    g_trig_cancelled = NO;
-    g_dtap_active = NO;
-    g_last_tap_up_ms = 0;
+    g_hk_state = SM_HK_IDLE;
+    g_trig_down_phys = NO;
+    g_lock_key_still_down = NO;
+    g_grace_pending_gen = 0;
+    g_down_dispatched = NO;
+    g_last_quick_tap_up_ms = 0;
     pthread_mutex_unlock(&g_hk_mu);
 }
 
@@ -2307,32 +3143,213 @@ static BOOL start_tap(BOOL preferActive) {
 }
 
 // -----------------------------------------------------------------------------
-// Menu Bar Status Item (Monochrome template Summon glyph)
+// Focus, Power, Lid Close, Screen Lock, Screensaver, & Idle Tracking
 // -----------------------------------------------------------------------------
-static NSImage *summon_menu_icon(BOOL ready) {
-    NSImage *img = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:NO drawingHandler:^BOOL(NSRect dst) {
+static pthread_mutex_t g_pause_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_pause_mask = 0;
+static _Atomic(int32_t) g_idle_timeout_sec = 300;
+static dispatch_source_t g_idle_timer = nil;
+static io_connect_t g_power_port = IO_OBJECT_NULL;
+static IONotificationPortRef g_power_notify = NULL;
+static io_object_t g_power_notifier = IO_OBJECT_NULL;
+static IONotificationPortRef g_lid_notify = NULL;
+static io_object_t g_lid_notifier = IO_OBJECT_NULL;
+
+static BOOL is_screen_locked_now(void) {
+    CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
+    if (!dict) return NO;
+    CFTypeRef locked = CFDictionaryGetValue(dict, CFSTR("CGSSessionScreenIsLocked"));
+    BOOL yes = (locked && CFGetTypeID(locked) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)locked));
+    CFRelease(dict);
+    return yes;
+}
+
+static int awake_online_display_count(void) {
+    CGDirectDisplayID ids[16];
+    uint32_t cnt = 0;
+    if (CGGetOnlineDisplayList(16, ids, &cnt) != kCGErrorSuccess) return 1;
+    int awake = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (!CGDisplayIsAsleep(ids[i])) awake++;
+    }
+    return awake;
+}
+
+static NSString *format_frontmost_tsv(int32_t *pidOut) {
+    NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!app) { if (pidOut) *pidOut = 0; return @""; }
+    if (pidOut) *pidOut = app.processIdentifier;
+    NSString *name = app.localizedName ?: app.bundleURL.lastPathComponent.stringByDeletingPathExtension ?: @"";
+    NSString *bid = app.bundleIdentifier ?: @"";
+    NSString *path = app.bundleURL.path ?: @"";
+    return [NSString stringWithFormat:@"%@\t%@\t%@", sanitize_tsv(name), sanitize_tsv(bid), sanitize_tsv(path)];
+}
+
+int32_t sm_host_frontmost_app(int32_t *pid_out, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSString *tsv = format_frontmost_tsv(pid_out);
+        if (!out || cap == 0 || tsv.length == 0) return 0;
+        NSData *utf8 = [tsv dataUsingEncoding:NSUTF8StringEncoding];
+        size_t n = utf8.length > cap ? cap : utf8.length;
+        if (n > 0) memcpy(out, utf8.bytes, n);
+        return (int32_t)n;
+    }
+}
+
+static const char *pause_reason_label(uint32_t mask) {
+    if (mask & SM_PAUSE_SLEEP) return "sleep";
+    if (mask & SM_PAUSE_LID_CLOSED) return "lid_closed";
+    if (mask & SM_PAUSE_SCREEN_SLEEP) return "screen_sleep";
+    if (mask & SM_PAUSE_SCREEN_LOCK) return "locked";
+    if (mask & SM_PAUSE_SCREENSAVER) return "screensaver";
+    if (mask & SM_PAUSE_RESIGN) return "switched_user";
+    if (mask & SM_PAUSE_USER) return "paused";
+    if (mask & SM_PAUSE_IDLE) return "idle";
+    return "";
+}
+
+static void pause_mask_set(uint32_t bit, uint64_t eff_uptime_ms) {
+    BOOL shouldEmit = NO;
+    uint32_t mask = 0;
+    pthread_mutex_lock(&g_pause_mu);
+    uint32_t prev = g_pause_mask;
+    g_pause_mask |= bit;
+    mask = g_pause_mask;
+    if (prev == 0 && mask != 0) shouldEmit = YES;
+    else if (prev != mask && (bit & (SM_PAUSE_SLEEP | SM_PAUSE_SCREEN_LOCK | SM_PAUSE_LID_CLOSED | SM_PAUSE_USER))) shouldEmit = YES;
+    pthread_mutex_unlock(&g_pause_mu);
+    if (shouldEmit) {
+        push_event(SM_EV_SESSION_PAUSED, eff_uptime_ms, (int32_t)mask, pause_reason_label(mask));
+    }
+}
+
+static void pause_mask_clear(uint32_t bit) {
+    BOOL shouldResume = NO;
+    pthread_mutex_lock(&g_pause_mu);
+    uint32_t prev = g_pause_mask;
+    g_pause_mask &= ~bit;
+    if (prev != 0 && g_pause_mask == 0) {
+        if (is_screen_locked_now()) {
+            g_pause_mask |= SM_PAUSE_SCREEN_LOCK;
+        } else {
+            shouldResume = YES;
+        }
+    }
+    pthread_mutex_unlock(&g_pause_mu);
+    if (shouldResume) {
+        int32_t pid = 0;
+        NSString *tsv = format_frontmost_tsv(&pid);
+        push_event(SM_EV_SESSION_RESUMED, sm_uptime_ms(), pid, tsv.UTF8String);
+    }
+}
+
+static void push_frontmost_focus(void) {
+    pthread_mutex_lock(&g_pause_mu);
+    BOOL paused = (g_pause_mask != 0);
+    pthread_mutex_unlock(&g_pause_mu);
+    if (paused) return;
+    int32_t pid = 0;
+    NSString *tsv = format_frontmost_tsv(&pid);
+    if (tsv.length > 0) {
+        push_event(SM_EV_FOCUS_CHANGED, sm_uptime_ms(), pid, tsv.UTF8String);
+    }
+}
+
+static void check_lid_state(void) {
+    if (is_clamshell_closed() && awake_online_display_count() == 0) {
+        pause_mask_set(SM_PAUSE_LID_CLOSED, sm_uptime_ms());
+    } else {
+        pause_mask_clear(SM_PAUSE_LID_CLOSED);
+    }
+}
+
+static void power_sleep_cb(void *refcon, io_service_t svc, natural_t msgType, void *msgArg) {
+    (void)refcon; (void)svc;
+    switch (msgType) {
+        case kIOMessageCanSystemSleep:
+            IOAllowPowerChange(g_power_port, (long)msgArg);
+            break;
+        case kIOMessageSystemWillSleep:
+            pause_mask_set(SM_PAUSE_SLEEP, sm_uptime_ms());
+            IOAllowPowerChange(g_power_port, (long)msgArg);
+            break;
+        case kIOMessageSystemHasPoweredOn:
+            pause_mask_clear(SM_PAUSE_SLEEP);
+            check_lid_state();
+            break;
+        default:
+            break;
+    }
+}
+
+static void lid_interest_cb(void *refcon, io_service_t svc, natural_t msgType, void *msgArg) {
+    (void)refcon; (void)svc; (void)msgType; (void)msgArg;
+    check_lid_state();
+    schedule_audio_reconcile();
+}
+
+void sm_host_set_idle_timeout_sec(int32_t sec) {
+    atomic_store(&g_idle_timeout_sec, sec > 0 ? sec : 0);
+}
+
+void sm_host_set_focus_paused_manual(int32_t paused) {
+    if (paused) pause_mask_set(SM_PAUSE_USER, sm_uptime_ms());
+    else pause_mask_clear(SM_PAUSE_USER);
+}
+
+// -----------------------------------------------------------------------------
+// 20x20pt 5-State Menu Bar Icon & Dropdown
+// -----------------------------------------------------------------------------
+static NSString *fmt_compact_elapsed(uint32_t sec) {
+    if (sec < 60) return @"1m";
+    uint32_t mins = sec / 60;
+    if (mins < 60) return [NSString stringWithFormat:@"%um", mins];
+    uint32_t hrs = mins / 60;
+    uint32_t rem = mins % 60;
+    if (rem == 0) return [NSString stringWithFormat:@"%uh", hrs];
+    return [NSString stringWithFormat:@"%uh %um", hrs, rem];
+}
+
+static NSImage *summon_menu_icon_state(int32_t state, uint32_t flags, uint32_t elapsed_sec,
+                                       float ar, float ag, float ab, BOOL darkMenuBar) {
+    BOOL showRing = (flags & SM_MENU_FLAG_SHOW_RING) != 0;
+    BOOL mono = (flags & SM_MENU_FLAG_MONOCHROME) != 0;
+    BOOL pausedSession = (flags & SM_MENU_FLAG_PAUSED_SESSION) != 0;
+
+    BOOL useTemplate = (state == SM_MENU_READY) || (state == SM_MENU_PAUSED) ||
+                       (state == SM_MENU_TRACKING && mono);
+
+    NSImage *img = [NSImage imageWithSize:NSMakeSize(20, 20) flipped:NO drawingHandler:^BOOL(NSRect dst) {
         (void)dst;
         CGContextRef cg = NSGraphicsContext.currentContext.CGContext;
-        CGPoint c = CGPointMake(9.0, 9.0);
-        CGFloat alpha = ready ? 1.0 : 0.55;
+        CGPoint c = CGPointMake(10.0, 10.0);
 
-        // Outer open portal arc
-        CGContextSetLineWidth(cg, 1.85);
+        CGFloat br = 0.0, bg = 0.0, bb = 0.0;
+        if (!useTemplate) {
+            if (darkMenuBar) { br = 1.0; bg = 1.0; bb = 1.0; }
+            else { br = 0.08; bg = 0.08; bb = 0.10; }
+        }
+        CGFloat baseAlpha = (state == SM_MENU_PAUSED) ? 0.50 : ((state == SM_MENU_ATTENTION) ? 0.56 : 0.94);
+
+        CGFloat coreR = (state == SM_MENU_TRACKING && showRing) ? 5.2 : 5.8;
+        CGFloat coreW = (state == SM_MENU_LISTENING) ? 1.80 : 1.55;
+
+        // Core open portal arc
+        CGContextSetLineWidth(cg, coreW);
         CGContextSetLineCap(cg, kCGLineCapRound);
-        CGContextSetRGBStrokeColor(cg, 0, 0, 0, alpha);
-        CGContextAddArc(cg, c.x, c.y, 6.4, 0.58, M_PI * 2.0 - 0.14, 0);
+        CGContextSetRGBStrokeColor(cg, br, bg, bb, baseAlpha);
+        CGContextAddArc(cg, c.x, c.y, coreR, 0.58, M_PI * 2.0 - 0.14, 0);
         CGContextStrokePath(cg);
 
-        // Snap dot in aperture
-        CGContextSetRGBFillColor(cg, 0, 0, 0, alpha);
-        CGFloat dx = c.x + cos(0.22) * 6.4;
-        CGFloat dy = c.y + sin(0.22) * 6.4;
-        CGContextFillEllipseInRect(cg, CGRectMake(dx - 1.15, dy - 1.15, 2.3, 2.3));
+        // Aperture snap dot
+        CGContextSetRGBFillColor(cg, br, bg, bb, baseAlpha);
+        CGFloat dx = c.x + cos(0.22) * coreR;
+        CGFloat dy = c.y + sin(0.22) * coreR;
+        CGContextFillEllipseInRect(cg, CGRectMake(dx - 1.05, dy - 1.05, 2.1, 2.1));
 
-        if (ready) {
-            // Crisp center 4-point spark
-            CGFloat d = 3.1;
-            CGFloat k = 0.95;
+        // Center glyph varies by state
+        if (state == SM_MENU_READY || state == SM_MENU_TRACKING) {
+            CGFloat d = 2.75, k = 0.85;
             CGMutablePathRef spark = CGPathCreateMutable();
             CGPathMoveToPoint(spark, NULL, c.x, c.y + d);
             CGPathAddQuadCurveToPoint(spark, NULL, c.x + k * 0.55, c.y + k * 0.55, c.x + d, c.y);
@@ -2343,26 +3360,92 @@ static NSImage *summon_menu_icon(BOOL ready) {
             CGContextAddPath(cg, spark);
             CGContextFillPath(cg);
             CGPathRelease(spark);
-        } else {
-            // Hollow ring while setup needed
-            CGContextSetLineWidth(cg, 1.35);
-            CGContextAddEllipseInRect(cg, CGRectMake(c.x - 2.3, c.y - 2.3, 4.6, 4.6));
+        } else if (state == SM_MENU_LISTENING) {
+            CGContextSetRGBFillColor(cg, ar, ag, ab, 1.0);
+            CGFloat d = 3.25, k = 0.95;
+            CGMutablePathRef spark = CGPathCreateMutable();
+            CGPathMoveToPoint(spark, NULL, c.x, c.y + d);
+            CGPathAddQuadCurveToPoint(spark, NULL, c.x + k * 0.55, c.y + k * 0.55, c.x + d, c.y);
+            CGPathAddQuadCurveToPoint(spark, NULL, c.x + k * 0.55, c.y - k * 0.55, c.x, c.y - d);
+            CGPathAddQuadCurveToPoint(spark, NULL, c.x - k * 0.55, c.y - k * 0.55, c.x - d, c.y);
+            CGPathAddQuadCurveToPoint(spark, NULL, c.x - k * 0.55, c.y + k * 0.55, c.x, c.y + d);
+            CGPathCloseSubpath(spark);
+            CGContextAddPath(cg, spark);
+            CGContextFillPath(cg);
+            CGPathRelease(spark);
+        } else if (state == SM_MENU_PAUSED) {
+            CGContextFillRect(cg, CGRectMake(c.x - 2.1, c.y - 2.2, 1.35, 4.4));
+            CGContextFillRect(cg, CGRectMake(c.x + 0.75, c.y - 2.2, 1.35, 4.4));
+        } else if (state == SM_MENU_ATTENTION) {
+            CGContextSetLineWidth(cg, 1.30);
+            CGContextAddEllipseInRect(cg, CGRectMake(c.x - 2.0, c.y - 2.0, 4.0, 4.0));
             CGContextStrokePath(cg);
+        }
+
+        // Outer state indicator
+        if (state == SM_MENU_TRACKING && showRing) {
+            CGFloat ringR = 8.4;
+            CGFloat rr = mono ? br : ar, rg = mono ? bg : ag, rb = mono ? bb : ab;
+            // Subtle whisper track
+            CGContextSetLineWidth(cg, 1.0);
+            CGContextSetRGBStrokeColor(cg, rr, rg, rb, mono ? 0.24 : 0.28);
+            CGContextAddEllipseInRect(cg, CGRectMake(c.x - ringR, c.y - ringR, ringR * 2, ringR * 2));
+            CGContextStrokePath(cg);
+            // Active clockwise dial arc filling over 60m (min 30 deg)
+            float frac = (float)(elapsed_sec % 3600) / 3600.0f;
+            CGFloat sweep = fmax(0.52, (CGFloat)frac * M_PI * 2.0);
+            CGFloat startA = M_PI * 0.5;
+            CGContextSetLineWidth(cg, 1.40);
+            CGContextSetLineCap(cg, kCGLineCapRound);
+            CGContextSetRGBStrokeColor(cg, rr, rg, rb, 0.96);
+            CGContextAddArc(cg, c.x, c.y, ringR, startA, startA - sweep, 1);
+            CGContextStrokePath(cg);
+        } else if (state == SM_MENU_LISTENING) {
+            CGContextSetLineWidth(cg, 1.45);
+            CGContextSetLineCap(cg, kCGLineCapRound);
+            CGContextSetRGBStrokeColor(cg, ar, ag, ab, 0.86);
+            CGContextAddArc(cg, c.x, c.y, 8.4, -0.66, 0.66, 0);
+            CGContextStrokePath(cg);
+            CGContextAddArc(cg, c.x, c.y, 8.4, M_PI - 0.66, M_PI + 0.66, 0);
+            CGContextStrokePath(cg);
+        } else if (state == SM_MENU_PAUSED && pausedSession) {
+            CGFloat dash[] = {1.5, 2.5};
+            CGContextSetLineDash(cg, 0, dash, 2);
+            CGContextSetLineWidth(cg, 1.0);
+            CGContextSetRGBStrokeColor(cg, br, bg, bb, 0.30);
+            CGContextAddEllipseInRect(cg, CGRectMake(c.x - 8.4, c.y - 8.4, 16.8, 16.8));
+            CGContextStrokePath(cg);
+            CGContextSetLineDash(cg, 0, NULL, 0);
+        } else if (state == SM_MENU_ATTENTION) {
+            CGContextSetBlendMode(cg, kCGBlendModeClear);
+            CGContextFillEllipseInRect(cg, CGRectMake(13.2, 13.2, 6.2, 6.2));
+            CGContextSetBlendMode(cg, kCGBlendModeNormal);
+            CGContextSetRGBFillColor(cg, 1.0, 0.68, 0.28, 1.0);
+            CGContextFillEllipseInRect(cg, CGRectMake(14.2, 14.2, 4.2, 4.2));
         }
         return YES;
     }];
-    img.template = YES;
+    img.template = useTemplate;
     return img;
 }
 
 @interface SMMenuHandler : NSObject <NSMenuDelegate>
 @property (nonatomic, strong) NSStatusItem *item;
 @property (nonatomic, strong) NSMenuItem *statusEntry;
-@property (nonatomic, assign) BOOL ready;
-@property (nonatomic, assign) BOOL lastIconReady;
-@property (nonatomic, assign) BOOL hasIconState;
+@property (nonatomic, strong) NSMenuItem *focusEntry;
+@property (nonatomic, strong) NSMenuItem *pauseItem;
+@property (nonatomic, assign) int32_t state;
+@property (nonatomic, assign) uint32_t flags;
+@property (nonatomic, assign) uint32_t elapsedMin;
+@property (nonatomic, assign) uint32_t elapsedSec;
+@property (nonatomic, assign) float accR;
+@property (nonatomic, assign) float accG;
+@property (nonatomic, assign) float accB;
 @property (nonatomic, copy) NSString *statusText;
-@property (nonatomic, copy) NSString *lastMenuTitle;
+@property (nonatomic, copy) NSString *focusText;
+@property (nonatomic, copy) NSString *lastIconKey;
+@property (nonatomic, copy) NSString *lastStatusTitle;
+@property (nonatomic, copy) NSString *lastFocusTitle;
 @end
 
 static SMMenuHandler *g_menu = nil;
@@ -2372,7 +3455,8 @@ static SMMenuHandler *g_menu = nil;
 - (void)install {
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     _statusText = @"Setup Needed";
-    _item.button.image = summon_menu_icon(NO);
+    _focusText = @"";
+    _accR = 0.30f; _accG = 0.92f; _accB = 0.56f;
     _item.button.imagePosition = NSImageOnly;
     _item.button.toolTip = @"Summon";
     [_item.button setAccessibilityLabel:@"Summon"];
@@ -2383,9 +3467,19 @@ static SMMenuHandler *g_menu = nil;
     _statusEntry = [[NSMenuItem alloc] initWithTitle:@"Status: Setup Needed" action:nil keyEquivalent:@""];
     _statusEntry.enabled = NO;
     [m addItem:_statusEntry];
+
+    _focusEntry = [[NSMenuItem alloc] initWithTitle:@"Focus: Idle" action:nil keyEquivalent:@""];
+    _focusEntry.enabled = NO;
+    _focusEntry.hidden = YES;
+    [m addItem:_focusEntry];
+
     [m addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *hist = [[NSMenuItem alloc] initWithTitle:@"History & Stats..." action:@selector(onHistory) keyEquivalent:@""];
+    _pauseItem = [[NSMenuItem alloc] initWithTitle:@"Pause Focus Tracking" action:@selector(onToggleFocusPause) keyEquivalent:@""];
+    _pauseItem.target = self;
+    [m addItem:_pauseItem];
+
+    NSMenuItem *hist = [[NSMenuItem alloc] initWithTitle:@"Activity & Stats..." action:@selector(onHistory) keyEquivalent:@""];
     hist.target = self;
     [m addItem:hist];
 
@@ -2410,51 +3504,91 @@ static SMMenuHandler *g_menu = nil;
     [self syncMenu];
 }
 
+- (BOOL)isDarkMenuBar {
+    NSAppearance *ap = _item.button.effectiveAppearance;
+    NSAppearanceName best = [ap bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]];
+    return [best isEqualToString:NSAppearanceNameDarkAqua];
+}
+
 - (void)syncMenu {
-    if (!_hasIconState || _lastIconReady != _ready) {
-        _item.button.image = summon_menu_icon(_ready);
-        _lastIconReady = _ready;
-        _hasIconState = YES;
+    BOOL dark = [self isDarkMenuBar];
+    uint32_t minBucket = _elapsedSec / 60;
+    NSString *key = [NSString stringWithFormat:@"%d_%u_%u_%.2f_%.2f_%.2f_%d",
+                     _state, _flags, minBucket, _accR, _accG, _accB, dark ? 1 : 0];
+    if (![_lastIconKey isEqualToString:key]) {
+        _lastIconKey = key;
+        _item.button.image = summon_menu_icon_state(_state, _flags, _elapsedSec, _accR, _accG, _accB, dark);
+        BOOL showTimer = ((_flags & SM_MENU_FLAG_SHOW_TIMER) != 0) && (_state == SM_MENU_TRACKING);
+        if (showTimer) {
+            _item.button.imagePosition = NSImageLeading;
+            NSString *t = [NSString stringWithFormat:@" %@", fmt_compact_elapsed(_elapsedSec)];
+            NSDictionary *attrs = @{
+                NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium],
+            };
+            _item.button.attributedTitle = [[NSAttributedString alloc] initWithString:t attributes:attrs];
+        } else {
+            _item.button.imagePosition = NSImageOnly;
+            _item.button.title = @"";
+        }
     }
-    NSString *lbl = (_statusText.length > 0) ? _statusText : (_ready ? @"Ready" : @"Setup Needed");
-    NSString *full = [NSString stringWithFormat:@"Status: %@", lbl];
-    if (![_lastMenuTitle isEqualToString:full]) {
-        _statusEntry.title = full;
-        _lastMenuTitle = full;
+
+    NSString *sFull = [NSString stringWithFormat:@"Status: %@", _statusText.length ? _statusText : @"Ready"];
+    if (![_lastStatusTitle isEqualToString:sFull]) {
+        _lastStatusTitle = sFull;
+        _statusEntry.title = sFull;
     }
+
+    if (_focusText.length > 0) {
+        _focusEntry.hidden = NO;
+        NSString *fFull = [NSString stringWithFormat:@"Focus: %@", _focusText];
+        if (![_lastFocusTitle isEqualToString:fFull]) {
+            _lastFocusTitle = fFull;
+            _focusEntry.title = fFull;
+        }
+    } else {
+        _focusEntry.hidden = YES;
+    }
+
+    BOOL userPaused = (_flags & SM_MENU_FLAG_USER_PAUSED) != 0;
+    _pauseItem.title = userPaused ? @"Resume Focus Tracking" : @"Pause Focus Tracking";
 }
 
 - (void)menuWillOpen:(NSMenu *)menu {
     (void)menu;
-    sm_log_cstr("menu_opened");
     [self syncMenu];
 }
 
-- (void)onHistory {
-    sm_log_cstr("menu_action history");
-    push_event(SM_EV_MENU_HISTORY, 0, 0, NULL);
-}
-
-- (void)onSettings {
-    sm_log_cstr("menu_action settings");
-    push_event(SM_EV_MENU_SETTINGS, 0, 0, NULL);
-}
-
-- (void)onPreview {
-    sm_log_cstr("menu_action preview_hud");
-    push_event(SM_EV_MENU_PREVIEW, 0, 0, NULL);
-}
-
-- (void)onReload {
-    sm_log_cstr("menu_action reload_targets");
-    push_event(SM_EV_MENU_RELOAD, 0, 0, NULL);
-}
-
-- (void)onQuit {
-    push_event(SM_EV_MENU_QUIT, 0, 0, NULL);
-}
+- (void)onToggleFocusPause { push_event(SM_EV_MENU_TOGGLE_FOCUS_PAUSE, 0, 0, NULL); }
+- (void)onHistory { push_event(SM_EV_MENU_HISTORY, 0, 0, NULL); }
+- (void)onSettings { push_event(SM_EV_MENU_SETTINGS, 0, 0, NULL); }
+- (void)onPreview { push_event(SM_EV_MENU_PREVIEW, 0, 0, NULL); }
+- (void)onReload { push_event(SM_EV_MENU_RELOAD, 0, 0, NULL); }
+- (void)onQuit { push_event(SM_EV_MENU_QUIT, 0, 0, NULL); }
 
 @end
+
+void sm_host_set_menu_state(int32_t state, uint32_t flags, uint32_t elapsed_sec,
+                            float accent_r, float accent_g, float accent_b,
+                            const uint8_t *status_txt, size_t status_len,
+                            const uint8_t *focus_txt, size_t focus_len) {
+    NSString *st = (status_txt && status_len) ? [[NSString alloc] initWithBytes:status_txt length:status_len encoding:NSUTF8StringEncoding] : @"";
+    NSString *ft = (focus_txt && focus_len) ? [[NSString alloc] initWithBytes:focus_txt length:focus_len encoding:NSUTF8StringEncoding] : @"";
+    float ar = sm_clamp01(accent_r, 0.30f);
+    float ag = sm_clamp01(accent_g, 0.92f);
+    float ab = sm_clamp01(accent_b, 0.56f);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_menu) return;
+        g_menu.state = state;
+        g_menu.flags = flags;
+        g_menu.elapsedSec = elapsed_sec;
+        g_menu.accR = ar;
+        g_menu.accG = ag;
+        g_menu.accB = ab;
+        g_menu.statusText = st ?: @"";
+        g_menu.focusText = ft ?: @"";
+        [g_menu syncMenu];
+    });
+}
 
 // -----------------------------------------------------------------------------
 // App/Window Scanner & AXUIElement Window Activator
@@ -2464,19 +3598,9 @@ static NSMutableArray *g_ax_windows = nil;
 static NSArray *g_installed_cache = nil;
 static CFAbsoluteTime g_installed_ts = 0;
 
-static NSString *sanitize_tsv(NSString *s) {
-    if (!s || s.length == 0) return @"";
-    NSString *out = [s stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
-    out = [out stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-    out = [out stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
-    return out;
-}
-
 static NSArray *scan_installed_apps(void) {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (g_installed_cache && (now - g_installed_ts) < 60.0) {
-        return g_installed_cache;
-    }
+    if (g_installed_cache && (now - g_installed_ts) < 60.0) return g_installed_cache;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *home = NSHomeDirectory();
     NSArray<NSString *> *roots = @[
@@ -2489,8 +3613,7 @@ static NSArray *scan_installed_apps(void) {
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     NSMutableArray *out = [NSMutableArray array];
     for (NSString *root in roots) {
-        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:root error:nil];
-        for (NSString *entry in entries) {
+        for (NSString *entry in [fm contentsOfDirectoryAtPath:root error:nil]) {
             if ([entry hasPrefix:@"."]) continue;
             NSString *full = [root stringByAppendingPathComponent:entry];
             if ([entry.pathExtension.lowercaseString isEqualToString:@"app"]) {
@@ -2547,30 +3670,23 @@ int32_t sm_host_scan_targets(uint8_t *out, size_t cap) {
                 CFTypeRef val = NULL;
                 if (AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute, &val) == kAXErrorSuccess && val) {
                     if (CFGetTypeID(val) == CFArrayGetTypeID()) {
-                        NSArray *wins = (__bridge NSArray *)val;
-                        for (id wObj in wins) {
+                        for (id wObj in (__bridge NSArray *)val) {
                             if (CFGetTypeID((__bridge CFTypeRef)wObj) != AXUIElementGetTypeID()) continue;
                             AXUIElementRef w = (__bridge AXUIElementRef)wObj;
                             AXUIElementSetMessagingTimeout(w, 0.06f);
                             CFTypeRef tRef = NULL;
                             NSString *title = @"";
                             if (AXUIElementCopyAttributeValue(w, kAXTitleAttribute, &tRef) == kAXErrorSuccess && tRef) {
-                                if (CFGetTypeID(tRef) == CFStringGetTypeID()) {
-                                    title = (__bridge_transfer NSString *)tRef;
-                                } else {
-                                    CFRelease(tRef);
-                                }
+                                if (CFGetTypeID(tRef) == CFStringGetTypeID()) title = (__bridge_transfer NSString *)tRef;
+                                else CFRelease(tRef);
                             }
                             if (title.length == 0) continue;
                             CFTypeRef mRef = NULL;
                             BOOL isMin = NO;
                             if (AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute, &mRef) == kAXErrorSuccess && mRef) {
                                 CFTypeID tid = CFGetTypeID(mRef);
-                                if (tid == CFBooleanGetTypeID()) {
-                                    isMin = CFBooleanGetValue((CFBooleanRef)mRef) ? YES : NO;
-                                } else if (tid == CFNumberGetTypeID()) {
-                                    isMin = [(__bridge NSNumber *)mRef boolValue];
-                                }
+                                if (tid == CFBooleanGetTypeID()) isMin = CFBooleanGetValue((CFBooleanRef)mRef) ? YES : NO;
+                                else if (tid == CFNumberGetTypeID()) isMin = [(__bridge NSNumber *)mRef boolValue];
                                 CFRelease(mRef);
                             }
                             NSInteger idx = (NSInteger)newAxWins.count;
@@ -2658,9 +3774,7 @@ static void raise_ax_window(pid_t pid, AXUIElementRef specific, BOOL unmin) {
             CFTypeID tid = CFGetTypeID(mRef);
             if (tid == CFBooleanGetTypeID()) isMin = CFBooleanGetValue((CFBooleanRef)mRef) ? YES : NO;
             else if (tid == CFNumberGetTypeID()) isMin = [(__bridge NSNumber *)mRef boolValue];
-            if (isMin) {
-                AXUIElementSetAttributeValue(w, kAXMinimizedAttribute, kCFBooleanFalse);
-            }
+            if (isMin) AXUIElementSetAttributeValue(w, kAXMinimizedAttribute, kCFBooleanFalse);
             CFRelease(mRef);
         }
         AXUIElementSetAttributeValue(w, kAXMainAttribute, kCFBooleanTrue);
@@ -2676,15 +3790,9 @@ void sm_host_activate_target(int32_t kind, int32_t pid, int32_t win_idx,
     NSURL *url = path.length > 0 ? [NSURL fileURLWithPath:path] : nil;
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (kind == SM_KIND_INSTALLED_APP) {
-            open_url_async(url);
-            return;
-        }
+        if (kind == SM_KIND_INSTALLED_APP) { open_url_async(url); return; }
         NSRunningApplication *app = pid > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:pid] : nil;
-        if (!app || app.isTerminated) {
-            open_url_async(url);
-            return;
-        }
+        if (!app || app.isTerminated) { open_url_async(url); return; }
         [app unhide];
         [app activateWithOptions:0];
 
@@ -2713,9 +3821,11 @@ int32_t sm_host_perm_flags(void) {
     else if (st == AVAuthorizationStatusDenied || st == AVAuthorizationStatusRestricted) f |= SM_PERM_MIC_DENIED;
     if (AXIsProcessTrusted()) f |= SM_PERM_AX;
     if (CGPreflightListenEventAccess()) f |= SM_PERM_LISTEN;
-    if (g_audio_running) f |= SM_PERM_AUDIO_RUNNING;
+    if (atomic_load(&g_audio_running)) f |= SM_PERM_AUDIO_RUNNING;
     if (g_tap != NULL) f |= SM_PERM_TAP_RUNNING;
     if (g_tap_active) f |= SM_PERM_TAP_ACTIVE;
+    if (atomic_load(&g_audio_warm_wanted)) f |= SM_PERM_AUDIO_WARM_WANTED;
+    if (IsSecureEventInputEnabled()) f |= SM_PERM_SECURE_INPUT;
     return f;
 }
 
@@ -2727,6 +3837,9 @@ void sm_host_request_mic(void) {
     }
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
         sm_log_fmt(@"mic_prompt_result granted=%s", granted ? "true" : "false");
+        if (granted && g_audio_ctrl_q) {
+            dispatch_async(g_audio_ctrl_q, ^{ reconcile_audio_on_q(YES); });
+        }
         push_event(SM_EV_PERM_CHANGED, 0, 0, NULL);
     }];
 }
@@ -2779,9 +3892,8 @@ void sm_host_ensure_armed(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         BOOL changed = NO;
         AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
-        if (st == AVAuthorizationStatusAuthorized && atomic_load(&g_warm_mic) && !g_audio_running) {
-            start_audio_if_authorized();
-            changed = YES;
+        if (st == AVAuthorizationStatusAuthorized && atomic_load(&g_audio_warm_wanted) && !atomic_load(&g_audio_running)) {
+            dispatch_async(g_audio_ctrl_q, ^{ reconcile_audio_on_q(YES); });
         }
         BOOL ax = AXIsProcessTrusted();
         BOOL listen = CGPreflightListenEventAccess();
@@ -2802,26 +3914,7 @@ void sm_host_ensure_armed(void) {
             if (listen) start_tap(NO);
             changed = YES;
         }
-        if (changed) {
-            push_event(SM_EV_PERM_CHANGED, 0, 0, NULL);
-        }
-    });
-}
-
-void sm_host_set_status_ready(int32_t ready) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!g_menu) return;
-        g_menu.ready = (ready != 0);
-        [g_menu syncMenu];
-    });
-}
-
-void sm_host_set_status_text(const uint8_t *msg, size_t len) {
-    NSString *txt = (msg && len) ? [[NSString alloc] initWithBytes:msg length:len encoding:NSUTF8StringEncoding] : @"";
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!g_menu) return;
-        g_menu.statusText = txt ?: @"";
-        [g_menu syncMenu];
+        if (changed) push_event(SM_EV_PERM_CHANGED, 0, 0, NULL);
     });
 }
 
@@ -2832,9 +3925,7 @@ void sm_host_set_dock_visible(int32_t visible) {
         g_want_dock = (visible != 0);
         if (!NSApp) return;
         NSApplicationActivationPolicy want = g_want_dock ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory;
-        if (NSApp.activationPolicy != want) {
-            [NSApp setActivationPolicy:want];
-        }
+        if (NSApp.activationPolicy != want) [NSApp setActivationPolicy:want];
     });
 }
 
@@ -2860,12 +3951,8 @@ void sm_host_activate_front(void) {
             [NSApp activate];
         };
         raiseOnce(NO);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            raiseOnce(NO);
-        });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            raiseOnce(NO);
-        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ raiseOnce(NO); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ raiseOnce(NO); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             for (NSWindow *w in NSApp.windows) {
                 if (g_hud && w == g_hud.panel) continue;
@@ -2877,9 +3964,9 @@ void sm_host_activate_front(void) {
     });
 }
 
-static id g_ws_obs1 = nil;
-static id g_ws_obs2 = nil;
-static id g_audio_obs = nil;
+static NSMutableArray *g_observers = nil;
+static AudioObjectPropertyListenerBlock g_dev_listener = nil;
+static AudioObjectPropertyListenerBlock g_def_in_listener = nil;
 
 int32_t sm_host_init(void) {
     int fds[2];
@@ -2891,42 +3978,122 @@ int32_t sm_host_init(void) {
     }
 
     g_asr_q = dispatch_queue_create("com.rhizomaticmonad.summon.asr", DISPATCH_QUEUE_SERIAL);
+    g_audio_ctrl_q = dispatch_queue_create("com.rhizomaticmonad.summon.audioctrl", DISPATCH_QUEUE_SERIAL);
 
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSApplication sharedApplication];
-        NSApplicationActivationPolicy initPolicy = g_want_dock ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory;
-        [NSApp setActivationPolicy:initPolicy];
+        [NSApp setActivationPolicy:(g_want_dock ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory)];
         g_hud = [[SMHudController alloc] init];
         [g_hud prewarm];
         g_menu = [[SMMenuHandler alloc] init];
         [g_menu install];
 
-        NSNotificationCenter *nc = NSWorkspace.sharedWorkspace.notificationCenter;
-        g_ws_obs1 = [nc addObserverForName:NSWorkspaceDidLaunchApplicationNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-            (void)n;
-            push_event(SM_EV_TARGETS_CHANGED, 0, 0, NULL);
-        }];
-        g_ws_obs2 = [nc addObserverForName:NSWorkspaceDidTerminateApplicationNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-            (void)n;
-            push_event(SM_EV_TARGETS_CHANGED, 0, 0, NULL);
-        }];
-        g_audio_obs = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-            (void)n;
-            pthread_mutex_lock(&g_audio_mu);
-            g_ring_w = 0;
-            g_ring_count = 0;
-            pthread_mutex_unlock(&g_audio_mu);
-            if (g_audio_running) {
-                [g_audio_engine.inputNode removeTapOnBus:0];
-                [g_audio_engine stop];
-                g_audio_running = NO;
+        g_observers = [NSMutableArray array];
+        NSNotificationCenter *ws = NSWorkspace.sharedWorkspace.notificationCenter;
+        NSDistributedNotificationCenter *dc = NSDistributedNotificationCenter.defaultCenter;
+
+        [g_observers addObject:[ws addObserverForName:NSWorkspaceDidLaunchApplicationNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; push_event(SM_EV_TARGETS_CHANGED, 0, 0, NULL);
+        }]];
+        [g_observers addObject:[ws addObserverForName:NSWorkspaceDidTerminateApplicationNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; push_event(SM_EV_TARGETS_CHANGED, 0, 0, NULL);
+        }]];
+        [g_observers addObject:[ws addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; push_frontmost_focus();
+        }]];
+        [g_observers addObject:[ws addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; push_frontmost_focus();
+        }]];
+        [g_observers addObject:[ws addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; pause_mask_set(SM_PAUSE_SLEEP, sm_uptime_ms());
+        }]];
+        [g_observers addObject:[ws addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; pause_mask_clear(SM_PAUSE_SLEEP); check_lid_state(); schedule_audio_reconcile();
+        }]];
+        [g_observers addObject:[ws addObserverForName:NSWorkspaceScreensDidSleepNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; pause_mask_set(SM_PAUSE_SCREEN_SLEEP, sm_uptime_ms());
+        }]];
+        [g_observers addObject:[ws addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; pause_mask_clear(SM_PAUSE_SCREEN_SLEEP); check_lid_state();
+        }]];
+        [g_observers addObject:[ws addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; pause_mask_set(SM_PAUSE_RESIGN, sm_uptime_ms());
+        }]];
+        [g_observers addObject:[ws addObserverForName:NSWorkspaceSessionDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; pause_mask_clear(SM_PAUSE_RESIGN);
+        }]];
+
+        [g_observers addObject:[dc addObserverForName:@"com.apple.screenIsLocked" object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; pause_mask_set(SM_PAUSE_SCREEN_LOCK, sm_uptime_ms());
+        }]];
+        [g_observers addObject:[dc addObserverForName:@"com.apple.screenIsUnlocked" object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; pause_mask_clear(SM_PAUSE_SCREEN_LOCK);
+        }]];
+        [g_observers addObject:[dc addObserverForName:@"com.apple.screensaver.didstart" object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; pause_mask_set(SM_PAUSE_SCREENSAVER, sm_uptime_ms());
+        }]];
+        [g_observers addObject:[dc addObserverForName:@"com.apple.screensaver.didstop" object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n; pause_mask_clear(SM_PAUSE_SCREENSAVER);
+        }]];
+
+        // CoreAudio hot-plug & default-input listeners
+        AudioObjectPropertyAddress devAddr = {
+            kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+        };
+        AudioObjectPropertyAddress defAddr = {
+            kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+        };
+        g_dev_listener = ^(UInt32 count, const AudioObjectPropertyAddress *addrs) {
+            (void)count; (void)addrs; schedule_audio_reconcile();
+        };
+        g_def_in_listener = ^(UInt32 count, const AudioObjectPropertyAddress *addrs) {
+            (void)count; (void)addrs; schedule_audio_reconcile();
+        };
+        AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &devAddr, g_audio_ctrl_q, g_dev_listener);
+        AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &defAddr, g_audio_ctrl_q, g_def_in_listener);
+
+        // IOKit system sleep & clamshell lid interest notifications
+        g_power_port = IORegisterForSystemPower(NULL, &g_power_notify, power_sleep_cb, &g_power_notifier);
+        if (g_power_notify) {
+            CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(g_power_notify), kCFRunLoopCommonModes);
+        }
+        io_service_t rootDomain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"));
+        if (rootDomain) {
+            g_lid_notify = IONotificationPortCreate(kIOMainPortDefault);
+            if (g_lid_notify) {
+                CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(g_lid_notify), kCFRunLoopCommonModes);
+                IOServiceAddInterestNotification(g_lid_notify, rootDomain, kIOGeneralInterest, lid_interest_cb, NULL, &g_lid_notifier);
             }
-            if (atomic_load(&g_warm_mic)) {
-                start_audio_if_authorized();
+            IOObjectRelease(rootDomain);
+        }
+
+        // 2s lightweight idle watcher
+        g_idle_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_source_set_timer(g_idle_timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, 250 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(g_idle_timer, ^{
+            int32_t limit = atomic_load(&g_idle_timeout_sec);
+            if (limit <= 0) {
+                pause_mask_clear(SM_PAUSE_IDLE);
+                return;
             }
-            push_event(SM_EV_PERM_CHANGED, 0, 0, NULL);
-        }];
+            CFTimeInterval idle = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
+            if (idle >= (CFTimeInterval)limit) {
+                uint64_t nowU = sm_uptime_ms();
+                uint64_t backMs = (uint64_t)(idle * 1000.0);
+                uint64_t eff = nowU > backMs ? nowU - backMs : 0;
+                pause_mask_set(SM_PAUSE_IDLE, eff);
+            } else if (idle < 2.0) {
+                pause_mask_clear(SM_PAUSE_IDLE);
+            }
+        });
+        dispatch_resume(g_idle_timer);
+
+        // Initial checks
+        if (is_screen_locked_now()) pause_mask_set(SM_PAUSE_SCREEN_LOCK, sm_uptime_ms());
+        check_lid_state();
+        dispatch_async(g_audio_ctrl_q, ^{ reconcile_audio_on_q(YES); });
         sm_host_ensure_armed();
+        push_frontmost_focus();
     });
 
     if (model_files_present()) {
@@ -2937,16 +4104,25 @@ int32_t sm_host_init(void) {
         sm_host_start_model_download();
     }
 
-    sm_log_fmt(@"summon_starting pid=%d version=0.3.0 backend=blood", getpid());
+    sm_log_fmt(@"summon_starting pid=%d version=0.4.0 backend=blood", getpid());
     return 1;
 }
 
 void sm_host_shutdown(void) {
     stop_tap();
-    if (g_audio_engine) {
-        [g_audio_engine.inputNode removeTapOnBus:0];
-        [g_audio_engine stop];
-        g_audio_running = NO;
+    if (g_idle_timer) { dispatch_source_cancel(g_idle_timer); g_idle_timer = nil; }
+    if (g_power_notify) {
+        IODeregisterForSystemPower(&g_power_notifier);
+        IONotificationPortDestroy(g_power_notify);
+        g_power_notify = NULL;
+    }
+    if (g_lid_notify) {
+        if (g_lid_notifier) IOObjectRelease(g_lid_notifier);
+        IONotificationPortDestroy(g_lid_notify);
+        g_lid_notify = NULL;
+    }
+    if (g_audio_ctrl_q) {
+        dispatch_sync(g_audio_ctrl_q, ^{ auhal_stop_locked_q(); });
     }
     if (g_asr_q) {
         dispatch_sync(g_asr_q, ^{

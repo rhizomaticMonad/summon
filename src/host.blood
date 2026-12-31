@@ -1,44 +1,67 @@
 namespace summon
 
 // Event codes matching host/sm_host.h
-pub const EV_NONE: i32            = 0i32
-pub const EV_TRIGGER_DOWN: i32    = 1i32
-pub const EV_TRIGGER_UP: i32      = 2i32
-pub const EV_TRIGGER_CANCEL: i32  = 3i32
-pub const EV_ASR_PARTIAL: i32     = 4i32
-pub const EV_ASR_FINAL: i32       = 5i32
-pub const EV_MENU_HISTORY: i32    = 6i32
-pub const EV_MENU_SETTINGS: i32   = 7i32
-pub const EV_MENU_PREVIEW: i32    = 8i32
-pub const EV_MENU_RELOAD: i32     = 9i32
-pub const EV_MENU_QUIT: i32       = 10i32
-pub const EV_PERM_CHANGED: i32    = 11i32
-pub const EV_ENGINE_READY: i32    = 12i32
-pub const EV_TARGETS_CHANGED: i32 = 13i32
-pub const EV_KEY_CAPTURED: i32    = 14i32
-pub const EV_MODEL_STATE: i32     = 15i32
+pub const EV_NONE: i32                   = 0i32
+pub const EV_TRIGGER_DOWN: i32           = 1i32
+pub const EV_TRIGGER_UP: i32             = 2i32
+pub const EV_TRIGGER_CANCEL: i32         = 3i32
+pub const EV_ASR_PARTIAL: i32            = 4i32
+pub const EV_ASR_FINAL: i32              = 5i32
+pub const EV_MENU_HISTORY: i32           = 6i32
+pub const EV_MENU_SETTINGS: i32          = 7i32
+pub const EV_MENU_PREVIEW: i32           = 8i32
+pub const EV_MENU_RELOAD: i32            = 9i32
+pub const EV_MENU_QUIT: i32              = 10i32
+pub const EV_PERM_CHANGED: i32           = 11i32
+pub const EV_ENGINE_READY: i32           = 12i32
+pub const EV_TARGETS_CHANGED: i32        = 13i32
+pub const EV_KEY_CAPTURED: i32           = 14i32
+pub const EV_MODEL_STATE: i32            = 15i32
+pub const EV_KEY_CAPTURE_PREVIEW: i32    = 16i32
+pub const EV_KEY_CAPTURE_REJECTED: i32   = 17i32
+pub const EV_AUDIO_CHANGED: i32          = 18i32
+pub const EV_FOCUS_CHANGED: i32          = 19i32
+pub const EV_SESSION_PAUSED: i32         = 20i32
+pub const EV_SESSION_RESUMED: i32        = 21i32
+pub const EV_MENU_TOGGLE_FOCUS_PAUSE: i32 = 22i32
 
-// Permission bitmask matching host/sm_host.h
-pub const PERM_MIC_AUTH: i32      = 1i32
-pub const PERM_MIC_DENIED: i32    = 2i32
-pub const PERM_AX: i32            = 4i32
-pub const PERM_LISTEN: i32        = 8i32
-pub const PERM_AUDIO_RUNNING: i32 = 16i32
-pub const PERM_TAP_RUNNING: i32   = 32i32
-pub const PERM_TAP_ACTIVE: i32    = 64i32
+// Permission & status bitmask matching host/sm_host.h
+pub const PERM_MIC_AUTH: i32          = 1i32
+pub const PERM_MIC_DENIED: i32        = 2i32
+pub const PERM_AX: i32                = 4i32
+pub const PERM_LISTEN: i32            = 8i32
+pub const PERM_AUDIO_RUNNING: i32     = 16i32
+pub const PERM_TAP_RUNNING: i32       = 32i32
+pub const PERM_TAP_ACTIVE: i32        = 64i32
+pub const PERM_AUDIO_WARM_WANTED: i32 = 128i32
+pub const PERM_SECURE_INPUT: i32      = 256i32
+
+// Platform capability flags
+pub const CAP_MODIFIER_ONLY_HOTKEY: u64 = 1u64
+pub const CAP_WINDOW_ENUM: u64          = 2u64
+pub const CAP_WINDOW_RAISE: u64         = 4u64
+pub const CAP_FOCUS_TRACK: u64          = 8u64
+pub const CAP_IDLE_TRACK: u64           = 16u64
+pub const CAP_DOCK_TOGGLE: u64          = 32u64
+pub const CAP_CUSTOM_HUD: u64           = 64u64
+pub const CAP_WAKE_FD: u64              = 128u64
+pub const CAP_AUTOSTART: u64            = 256u64
 
 // Candidate kinds matching host/sm_host.h
 pub const KIND_RUNNING_APP: i32   = 0i32
 pub const KIND_WINDOW: i32        = 1i32
 pub const KIND_INSTALLED_APP: i32 = 2i32
 
-// Rim material IDs matching Blood Hex hex_hud.metal + Custom RGB rim
-pub const RIM_SANGUINE: i32 = 49i32
+// Rim material IDs matching Hex hex_hud.metal + curated optical presets + Custom RGB rim
 pub const RIM_PEARL: i32    = 27i32
 pub const RIM_PRISM: i32    = 47i32
+pub const RIM_SANGUINE: i32 = 49i32
 pub const RIM_CUSTOM: i32   = 51i32
+pub const RIM_SOLAR: i32    = 52i32
+pub const RIM_AURORA: i32   = 53i32
+pub const RIM_COBALT: i32   = 54i32
 
-// Hotkey kinds
+// Legacy hotkey kinds (for v1 config migration)
 pub const KEY_LEFT_OPT: i32   = 0i32
 pub const KEY_RIGHT_OPT: i32  = 1i32
 pub const KEY_LEFT_CMD: i32   = 2i32
@@ -48,9 +71,72 @@ pub const KEY_RIGHT_CTRL: i32 = 5i32
 pub const KEY_FN: i32         = 6i32
 pub const KEY_CUSTOM: i32     = 7i32
 
+// Unified keybind kinds
+pub const BIND_NONE: i32     = 0i32
+pub const BIND_MODIFIER: i32 = 1i32
+pub const BIND_KEY: i32      = 2i32
+
+// Modifier side disambiguation
+pub const SIDE_EITHER: i32 = 0i32
+pub const SIDE_LEFT: i32   = 1i32
+pub const SIDE_RIGHT: i32  = 2i32
+
+// Portable modifier bitmask
+pub const MOD_META: u32  = 1u32
+pub const MOD_ALT: u32   = 2u32
+pub const MOD_CTRL: u32  = 4u32
+pub const MOD_SHIFT: u32 = 8u32
+pub const MOD_FN: u32    = 16u32
+
 // Hotkey modes
 pub const MODE_HOLD: i32       = 0i32
-pub const MODE_DOUBLE_TAP: i32 = 1i32
+pub const MODE_TAP: i32        = 1i32
+pub const MODE_HOLD_OR_2X: i32 = 2i32
+pub const MODE_DOUBLE_TAP: i32 = 3i32
+
+// Capture targets
+pub const CAPTURE_TRIGGER: i32 = 0i32
+pub const CAPTURE_CANCEL: i32  = 1i32
+
+// Audio input routing & standby policy
+pub const AUDIO_INPUT_AUTO: i32    = 0i32
+pub const AUDIO_INPUT_DEFAULT: i32 = 1i32
+pub const AUDIO_INPUT_DEVICE: i32  = 2i32
+
+pub const WARM_SMART: i32     = 0i32
+pub const WARM_ON_DEMAND: i32 = 1i32
+pub const WARM_ALWAYS: i32    = 2i32
+
+// Audio transport kinds
+pub const TRANSPORT_BUILTIN: i32    = 0i32
+pub const TRANSPORT_WIRED: i32      = 1i32
+pub const TRANSPORT_BLUETOOTH: i32  = 2i32
+pub const TRANSPORT_CONTINUITY: i32 = 3i32
+pub const TRANSPORT_VIRTUAL: i32    = 4i32
+
+// Focus pause reason bitmask
+pub const PAUSE_SLEEP: i32        = 1i32
+pub const PAUSE_SCREEN_SLEEP: i32 = 2i32
+pub const PAUSE_SCREEN_LOCK: i32  = 4i32
+pub const PAUSE_SCREENSAVER: i32  = 8i32
+pub const PAUSE_RESIGN: i32       = 16i32
+pub const PAUSE_IDLE: i32         = 32i32
+pub const PAUSE_USER: i32         = 64i32
+pub const PAUSE_LID_CLOSED: i32   = 128i32
+
+// 5-state Menu Bar Icon states
+pub const MENU_READY: i32     = 0i32
+pub const MENU_TRACKING: i32  = 1i32
+pub const MENU_LISTENING: i32 = 2i32
+pub const MENU_PAUSED: i32    = 3i32
+pub const MENU_ATTENTION: i32 = 4i32
+
+// Menu Bar Icon flags
+pub const MENU_FLAG_SHOW_RING: u32      = 1u32
+pub const MENU_FLAG_MONOCHROME: u32     = 2u32
+pub const MENU_FLAG_SHOW_TIMER: u32     = 4u32
+pub const MENU_FLAG_PAUSED_SESSION: u32 = 8u32
+pub const MENU_FLAG_USER_PAUSED: u32    = 16u32
 
 // Model states
 pub const MODEL_ERROR: i32       = -1i32
@@ -62,6 +148,7 @@ pub const MODEL_LOADING: i32     = 3i32
 // HUD positions
 pub const HUD_POS_TOP: i32    = 0i32
 pub const HUD_POS_BOTTOM: i32 = 1i32
+pub const HUD_POS_NONE: i32   = 2i32
 
 // Shared 96-byte @repr(C) spring state stepped at 240Hz by Blood
 @repr(C)
@@ -103,15 +190,19 @@ pub extern service SmHost {
     fn asr_flush(rec: u64, stream: u64, mut text_out: [u8]) -> i32 = "sm_asr_flush"
     fn wav_read_16k_mono(path: [u8], mut out: [f32]) -> i32 = "sm_wav_read_16k_mono"
 
-    // Host lifecycle, wakeup, logging, paths
+    // Host lifecycle, wakeup, clocks, logging, paths
     fn init() -> i32 = "sm_host_init"
     fn shutdown() = "sm_host_shutdown"
+    fn capabilities() -> u64 = "sm_host_capabilities"
     fn wake_fd() -> i32 = "sm_host_wake_fd"
     fn poll_event(mut ev_kind: i32, mut ev_gen: u64, mut ev_arg: i32, mut text_out: [u8]) -> i32 = "sm_host_poll_event"
     fn log(msg: [u8]) = "sm_host_log"
     fn now_ms() -> u64 = "sm_host_now_ms"
+    fn continuous_ms() -> u64 = "sm_host_continuous_ms"
     fn unix_sec() -> u64 = "sm_host_unix_sec"
+    fn local_day(unix_sec: u64, day_delta: i32, mut ymd_out: u32, mut start_sec_out: u64, mut end_sec_out: u64) = "sm_host_local_day"
     fn data_dir(mut out: [u8]) -> i32 = "sm_host_data_dir"
+    fn append_line(path: [u8], line: [u8]) -> i32 = "sm_host_append_line"
 
     // Permissions, login item, & window helpers
     fn perm_flags() -> i32 = "sm_host_perm_flags"
@@ -121,17 +212,27 @@ pub extern service SmHost {
     fn ensure_armed() = "sm_host_ensure_armed"
     fn set_dock_visible(visible: i32) = "sm_host_set_dock_visible"
     fn activate_front() = "sm_host_activate_front"
-    fn set_status_ready(ready: i32) = "sm_host_set_status_ready"
-    fn set_status_text(msg: [u8]) = "sm_host_set_status_text"
     fn get_launch_at_login() -> i32 = "sm_host_get_launch_at_login"
     fn set_launch_at_login(enabled: i32) = "sm_host_set_launch_at_login"
-    fn set_warm_mic(enabled: i32) = "sm_host_set_warm_mic"
     fn session_done(gen: u64) = "sm_host_session_done"
 
-    // Configurable trigger hotkey & capture
-    fn set_hotkey(kind: i32, keycode: i32, mods: u32, mode: i32) = "sm_host_set_hotkey"
-    fn begin_key_capture() = "sm_host_begin_key_capture"
+    // 5-state Menu Bar / System Tray
+    fn set_menu_state(state: i32, flags: u32, elapsed_sec: u32, accent_r: f32, accent_g: f32, accent_b: f32, status_txt: [u8], focus_txt: [u8]) = "sm_host_set_menu_state"
+
+    // Unified keybinds & capture
+    fn set_keybinds(trig_kind: i32, trig_kc: i32, trig_mods: u32, trig_side: i32, trig_mode: i32, dtap_ms: u32, cancel_kind: i32, cancel_kc: i32, cancel_mods: u32) = "sm_host_set_keybinds"
+    fn begin_key_capture_target(target: i32) = "sm_host_begin_key_capture_target"
     fn cancel_key_capture() = "sm_host_cancel_key_capture"
+
+    // Smart Audio Routing (AirPods-safe CoreAudio AUHAL)
+    fn list_audio_inputs(mut out: [u8]) -> i32 = "sm_host_list_audio_inputs"
+    fn set_audio_policy(input_mode: i32, uid: [u8], warm_policy: i32) = "sm_host_set_audio_policy"
+    fn audio_status_line(mut out: [u8]) -> i32 = "sm_host_audio_status_line"
+
+    // Focus tracking hooks
+    fn frontmost_app(mut pid_out: i32, mut out: [u8]) -> i32 = "sm_host_frontmost_app"
+    fn set_idle_timeout_sec(sec: i32) = "sm_host_set_idle_timeout_sec"
+    fn set_focus_paused_manual(paused: i32) = "sm_host_set_focus_paused_manual"
 
     // First-run model download
     fn model_status() -> i32 = "sm_host_model_status"

@@ -4,7 +4,7 @@ Summon's own source code is covered by the root [LICENSE](LICENSE). The notices 
 
 ## Hex (Liquid Glass HUD View & Rim Shader)
 
-Summon directly reuses and adapts the Liquid Glass HUD view, fixed `588 x 120` capsule optics, and Metal rim shader (`hex_hud.metal`, including the Sanguine, Pearl, and Prism presets) from [Hex](https://anoma.ly/hex/) (`https://github.com/anomalyco/hex`) inside `host/mac_host.m` (`kHexRimMetalSource` and `SMHudController`). Summon extends the shader with `SM_RIM_CUSTOM` (custom RGB tinting) and `glow_gain`.
+Summon directly reuses and adapts the Liquid Glass HUD view, fixed `588 x 120` capsule optics, and Metal rim shader (`hex_hud.metal`, including the Sanguine, Pearl, and Prism presets) from [Hex](https://anoma.ly/hex/) (`https://github.com/anomalyco/hex`) inside `host/mac_host.m` (`kHexRimMetalSource` and `SMHudController`). Summon extends the shader with `SM_RIM_SOLAR`, `SM_RIM_AURORA`, `SM_RIM_COBALT`, `SM_RIM_CUSTOM` (custom RGB tinting), and `glow_gain`.
 
 ```text
 MIT License

@@ -2,7 +2,7 @@
 # During private pre-release testing, install from source with Formula/summon.rb:
 #   brew install rhizomaticmonad/tap/summon
 cask "summon" do
-  version "0.3.0"
+  version "0.4.0"
   sha256 "REPLACE_WITH_NOTARIZED_ZIP_SHA256"
 
   url "https://github.com/rhizomaticMonad/summon/releases/download/v#{version}/Summon-#{version}-macos-arm64.zip"

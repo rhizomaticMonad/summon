@@ -31,19 +31,187 @@ priv fn get_data_dir() -> str needs { SmHost } {
     buf_to_str(buf, n)
 }
 
+priv fn sync_today_clock(mut s: AppState) needs { SmHost } {
+    let now = SmHost.unix_sec()
+    s.now_sec = now
+    let ymd: u32 = 0u32
+    let ds: u64 = 0u64
+    let de: u64 = 0u64
+    SmHost.local_day(now, 0i32, mut ymd, mut ds, mut de)
+    s.today_ymd = ymd
+    s.today_start_sec = ds
+    s.today_end_sec = de
+}
+
+priv fn refresh_audio_devices(mut s: AppState) needs { SmHost } {
+    let buf = Vec.filled<u8>(8192u64, 0u8)
+    let n = SmHost.list_audio_inputs(mut buf.items.slice_mut(0u64, buf.len()))
+    let out: Vec<AudioDevRow> = []
+    if n > 0i32 {
+        for ln in buf_to_str(buf, n).lines() {
+            if ln.is_empty() { continue }
+            let cols = ln.split("\t")
+            if cols.len() < 6u64 { continue }
+            let trans = (std.num.parse_i64(cols[2]) catch { std.Malformed { .. } => 4i64, std.Overflow { .. } => 4i64 }).to_i32()
+            out.push(AudioDevRow {
+                uid: cols[0].clone()
+                name: cols[1].clone()
+                transport: trans
+                is_default: cols[3] == "1"
+                is_active: cols[4] == "1"
+                is_warm: cols[5] == "1"
+            })
+        }
+    }
+    s.audio_devices = move out
+    let sbuf = Vec.filled<u8>(512u64, 0u8)
+    let sn = SmHost.audio_status_line(mut sbuf.items.slice_mut(0u64, sbuf.len()))
+    let line = buf_to_str(sbuf, sn)
+    if !line.is_empty() { s.audio_status = line }
+}
+
 priv fn apply_config_to_host(cfg: Config) needs { SmHost } {
-    SmHost.set_hotkey(cfg.hotkey_kind, cfg.hotkey_keycode, cfg.hotkey_mods, cfg.hotkey_mode)
-    SmHost.set_warm_mic(if cfg.warm_mic { 1i32 } else { 0i32 })
+    let tk = keybind_kind_code(cfg.hotkey)
+    let tkc = if cfg.hotkey.platform == "macos" && cfg.hotkey.platform_code >= 0i32 {
+        cfg.hotkey.platform_code
+    } else {
+        mac_keycode_for_name(cfg.hotkey.key)
+    }
+    let tmods = keybind_mod_mask(cfg.hotkey)
+    let tside = keybind_side_code(cfg.hotkey)
+
+    let ck = keybind_kind_code(cfg.cancel_key)
+    let ckc = if cfg.cancel_key.platform == "macos" && cfg.cancel_key.platform_code >= 0i32 {
+        cfg.cancel_key.platform_code
+    } else {
+        mac_keycode_for_name(cfg.cancel_key.key)
+    }
+    let cmods = keybind_mod_mask(cfg.cancel_key)
+
+    SmHost.set_keybinds(tk, tkc, tmods, tside, cfg.hotkey_mode, cfg.double_tap_ms, ck, ckc, cmods)
+    let ub = str_bytes(cfg.audio_device_uid)
+    SmHost.set_audio_policy(cfg.audio_input_mode, ub.items.view_of(), cfg.audio_warm_policy)
+    SmHost.set_idle_timeout_sec(if cfg.focus_scope == FOCUS_SCOPE_OFF { 0i32 } else { cfg.idle_timeout_sec })
     SmHost.hud_set_style(cfg.rim_mat, cfg.custom_r, cfg.custom_g, cfg.custom_b, cfg.glow_gain, cfg.hud_pos)
+}
+
+priv fn sync_menu_icon(s: AppState) needs { SmHost } {
+    let st = live_menu_state(s)
+    let flags: u32 = 0u32
+    if s.cfg.menu_show_ring { flags |= MENU_FLAG_SHOW_RING }
+    if s.cfg.menu_ring_style == 2i32 { flags |= MENU_FLAG_MONOCHROME }
+    if s.cfg.menu_show_timer { flags |= MENU_FLAG_SHOW_TIMER }
+    if st == MENU_PAUSED && !s.active_focus.app.is_empty() { flags |= MENU_FLAG_PAUSED_SESSION }
+    if (s.active_focus.pause_reason & PAUSE_USER) != 0i32 { flags |= MENU_FLAG_USER_PAUSED }
+
+    let (ar, ag, ab) = if st == MENU_LISTENING { rim_rgb(s.cfg) } else { menu_ring_rgb(s.cfg) }
+    let elapsed_sec: u32 = if st == MENU_TRACKING { (s.active_focus.active_ms / 1000u64).to_u32() } else { 0u32 }
+
+    let status_txt = if st == MENU_LISTENING {
+        "Listening..."
+    } else if st == MENU_ATTENTION {
+        if s.model_status == MODEL_DOWNLOADING {
+            "Downloading model (${s.model_progress}%)"
+        } else if s.model_status == MODEL_LOADING {
+            "Loading speech model..."
+        } else {
+            "Setup Needed"
+        }
+    } else {
+        "Ready · ${format_hotkey_full(s.cfg)}"
+    }
+
+    let focus_txt = if s.cfg.focus_scope == FOCUS_SCOPE_OFF {
+        ""
+    } else if s.active_focus.state == .Tracking || s.active_focus.state == .Pending {
+        "${s.active_focus.app} · ${fmt_duration_ms(s.active_focus.active_ms)}"
+    } else if s.active_focus.state == .Paused {
+        "Paused (${pause_reason_text(s.active_focus.pause_reason)})"
+    } else {
+        ""
+    }
+
+    let sb = str_bytes(status_txt)
+    let fb = str_bytes(focus_txt)
+    SmHost.set_menu_state(st, flags, elapsed_sec, ar, ag, ab, sb.items.view_of(), fb.items.view_of())
+}
+
+priv fn recompute_analytics(mut s: AppState) needs { SmHost } {
+    sync_today_clock(mut s)
+    let cur_ymds: Vec<u32> = []
+    let prev_ymds: Vec<u32> = []
+    let now = s.now_sec
+    let ymd: u32 = 0u32
+    let ds: u64 = 0u64
+    let de: u64 = 0u64
+
+    match s.active_range {
+        .Today => {
+            cur_ymds.push(s.today_ymd)
+            SmHost.local_day(now, -1i32, mut ymd, mut ds, mut de)
+            prev_ymds.push(ymd)
+        }
+        .Days7 => {
+            for d in -6i32..=0i32 {
+                SmHost.local_day(now, d, mut ymd, mut ds, mut de)
+                cur_ymds.push(ymd)
+            }
+            for d in -13i32..=-7i32 {
+                SmHost.local_day(now, d, mut ymd, mut ds, mut de)
+                prev_ymds.push(ymd)
+            }
+        }
+        .Days30 => {
+            for d in -29i32..=0i32 {
+                SmHost.local_day(now, d, mut ymd, mut ds, mut de)
+                cur_ymds.push(ymd)
+            }
+            for d in -59i32..=-30i32 {
+                SmHost.local_day(now, d, mut ymd, mut ds, mut de)
+                prev_ymds.push(ymd)
+            }
+        }
+        .All => {}
+    }
+    s.analytics = compute_range_analytics(
+        s.daily,
+        s.focus_sessions,
+        s.active_focus,
+        s.active_range,
+        s.today_ymd,
+        cur_ymds,
+        prev_ymds,
+        s.today_start_sec,
+        s.apps,
+        s.sort_by_summons,
+    )
 }
 
 priv fn persist_cfg(mut s: AppState) needs { SmHost, std.sys.Fs } {
     let err = save_config(s.data_dir, s.cfg)
-    if !err.is_empty() {
-        log_line("save_config_err: $err")
-    }
+    if !err.is_empty() { log_line("save_config_err: $err") }
     apply_config_to_host(s.cfg)
+    refresh_audio_devices(mut s)
     sync_perms(mut s)
+}
+
+priv fn commit_focus_session(mut s: AppState, sess: FocusSession) needs { SmHost, std.sys.Fs } {
+    daily_record_focus(mut s.daily, sess)
+    s.focus_sessions.push(sess.clone())
+    if s.focus_sessions.len() > 2000u64 {
+        let drop = s.focus_sessions.len() - 2000u64
+        let kept: Vec<FocusSession> = []
+        for i in drop..s.focus_sessions.len() { kept.push(s.focus_sessions[i].clone()) }
+        s.focus_sessions = move kept
+    }
+    let fp = focus_path(s.data_dir)
+    let fpb = str_bytes(fp)
+    let ln = std.json.encode<FocusSession>(sess)
+    let lnb = str_bytes(ln)
+    let _ = SmHost.append_line(fpb.items.view_of(), lnb.items.view_of())
+    let derr = save_daily_store(s.data_dir, s.daily)
+    if !derr.is_empty() { log_line("save_daily_err: $derr") }
+    clear_live_checkpoint(s.data_dir)
 }
 
 priv fn refresh_targets(mut s: AppState) needs { SmHost } {
@@ -56,7 +224,7 @@ priv fn refresh_targets(mut s: AppState) needs { SmHost } {
     s.windows = move wins
 }
 
-priv fn sync_perms(mut s: AppState) needs { SmHost } {
+priv fn sync_perms(mut s: AppState) needs { SmHost, std.sys.Fs } {
     SmHost.ensure_armed()
     let flags = SmHost.perm_flags()
     s.mic_auth = (flags & PERM_MIC_AUTH) != 0i32
@@ -66,46 +234,67 @@ priv fn sync_perms(mut s: AppState) needs { SmHost } {
     s.audio_running = (flags & PERM_AUDIO_RUNNING) != 0i32
     s.tap_running = (flags & PERM_TAP_RUNNING) != 0i32
     s.tap_active = (flags & PERM_TAP_ACTIVE) != 0i32
+    s.warm_wanted = (flags & PERM_AUDIO_WARM_WANTED) != 0i32
+    s.secure_input = (flags & PERM_SECURE_INPUT) != 0i32
     s.model_status = SmHost.model_status()
     s.model_progress = SmHost.model_progress()
-    s.now_sec = SmHost.unix_sec()
+    sync_today_clock(mut s)
 
-    let ready = s.mic_auth && s.ax_ok && s.tap_running && (s.audio_running || !s.cfg.warm_mic)
-    SmHost.set_status_ready(if ready { 1i32 } else { 0i32 })
-    let st_txt = if ready {
-        "Ready · ${format_hotkey_full(s.cfg)}"
-    } else if s.model_status == MODEL_DOWNLOADING {
-        "Downloading model (${s.model_progress}%)"
-    } else if s.model_status == MODEL_LOADING {
-        "Loading speech model..."
-    } else {
-        "Setup Needed"
+    // Tick focus timer
+    let u = SmHost.now_ms()
+    let c = SmHost.continuous_ms()
+    let n_ymd: u32 = 0u32
+    let n_ds: u64 = 0u64
+    let n_de: u64 = 0u64
+    SmHost.local_day(s.now_sec, 1i32, mut n_ymd, mut n_ds, mut n_de)
+    match focus_on_tick(mut s.active_focus, s.now_sec, u, c, n_ymd, n_de) {
+        .Some(sess) => { commit_focus_session(mut s, sess) }
+        .None => {}
     }
-    let st_b = str_bytes(st_txt)
-    SmHost.set_status_text(st_b.items.view_of())
 
+    // Periodic 30s crash-recovery checkpoint while actively tracking
+    if s.active_focus.state == .Tracking && u >= s.active_focus.last_checkpoint_ms + CHECKPOINT_EVERY_MS {
+        s.active_focus.last_checkpoint_ms = u
+        let _ = save_live_checkpoint(s.data_dir, LiveCheckpoint {
+            app: s.active_focus.app.clone()
+            bundle_id: s.active_focus.bundle_id.clone()
+            start_ts_sec: s.active_focus.start_ts_sec
+            last_ts_sec: s.now_sec
+            active_ms: s.active_focus.active_ms
+            via_summon: s.active_focus.via_summon
+            summon_ts_sec: s.active_focus.summon_ts_sec
+            day_ymd: s.active_focus.day_ymd
+        })
+    }
+
+    // Refresh analytics while Activity is visible
+    if s.show_window && s.active_tab == .Activity {
+        recompute_analytics(mut s)
+    }
+
+    let ready = s.mic_auth && s.ax_ok && s.tap_running && (s.audio_running || !s.warm_wanted)
     if ready && !s.was_ready {
         s.was_ready = true
         refresh_targets(mut s)
-        let mode_str = if s.tap_active { "active" } else { "listen_only" }
-        log_line("summon_ready mode=$mode_str")
-        if s.show_window && s.onboarding_mode {
-            SmHost.activate_front()
-        }
+        refresh_audio_devices(mut s)
+        let m_str = if s.tap_active { "active" } else { "listen_only" }
+        log_line("summon_ready mode=$m_str")
+        if s.show_window && s.onboarding_mode { SmHost.activate_front() }
     } else if !ready {
         s.was_ready = false
     }
 
+    sync_menu_icon(s)
+
     if !s.did_initial_check {
         s.did_initial_check = true
         let perms_ok = s.mic_auth && s.ax_ok
-        log_line("status mic_auth=${s.mic_auth} ax=${s.ax_ok} listen=${s.listen_ok} audio=${s.audio_running} tap=${s.tap_running} model=${s.model_status}")
+        log_line("status mic_auth=${s.mic_auth} ax=${s.ax_ok} audio=${s.audio_running} warm_wanted=${s.warm_wanted} tap=${s.tap_running} model=${s.model_status}")
         if !perms_ok || !s.cfg.did_complete_setup {
             s.onboarding_mode = true
             s.show_window = true
             SmHost.set_dock_visible(1i32)
             SmHost.activate_front()
-            log_line("onboarding_shown")
         }
     }
 }
@@ -126,44 +315,48 @@ priv fn fire_snap(mut s: AppState, ev_gen: u64, cand: Candidate, spoken: str, re
         ""
     }
     let clean = spoken.trim()
-    // Clean HUD pill: zero milliseconds in the confirmation banner!
-    let sec = if !win_title.is_empty() { win_title.clone() } else { "" }
-
     let title_b = str_bytes(title)
-    let sec_b = str_bytes(sec)
+    let sec_b = str_bytes(win_title)
     let icon_b = str_bytes(cand.path)
     SmHost.hud_snap(title_b.items.view_of(), sec_b.items.view_of(), icon_b.items.view_of(), cand.pid)
 
-    let ts = SmHost.unix_sec()
-    s.now_sec = ts
+    sync_today_clock(mut s)
+    let u = SmHost.now_ms()
+    let c = SmHost.continuous_ms()
     let entry = HistoryEntry {
-        ts_sec: ts
+        ts_sec: s.now_sec
         app: title.clone()
         window: win_title
-        spoken: clean.clone()
+        spoken: clean
         midword
         elapsed_ms
     }
     append_history_capped(mut s.history, move entry)
-    s.stats = compute_stats(s.history)
-    let err = save_history(s.data_dir, s.history)
-    if !err.is_empty() {
-        log_line("save_history_err: $err")
-    }
+    daily_record_summon(mut s.daily, s.today_ymd, title, midword, elapsed_ms)
+    let herr = save_history(s.data_dir, s.history)
+    if !herr.is_empty() { log_line("save_history_err: $herr") }
+    let derr = save_daily_store(s.data_dir, s.daily)
+    if !derr.is_empty() { log_line("save_daily_err: $derr") }
+
+    // Arm focus timer linkage (Summoned-only default starts cleanly when app focuses!)
+    focus_on_summon(mut s.active_focus, s.now_sec, u, c, title, cand.path, cand.kind, midword, s.today_ymd, s.today_end_sec, s.cfg.focus_scope)
+    recompute_analytics(mut s)
+    sync_menu_icon(s)
 
     s.last_event = "Summoned $title"
     s.last_snapped = true
     log_line("SUMMON app=\"$title\" kind=${cand.kind} midword=$midword elapsed_ms=$elapsed_ms $reason")
 }
 
-priv fn open_window(mut s: AppState, onb: bool, tab: AppTab) needs { SmHost } {
+priv fn open_window(mut s: AppState, onb: bool, tab: NavTab) needs { SmHost, std.sys.Fs } {
     sync_perms(mut s)
+    refresh_audio_devices(mut s)
+    recompute_analytics(mut s)
     s.onboarding_mode = onb
     s.active_tab = tab
     s.show_window = true
     SmHost.set_dock_visible(1i32)
     SmHost.activate_front()
-    log_line("window_open onb=$onb")
 }
 
 priv fn drain_host_events(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { SmHost, std.sys.Fs } {
@@ -187,6 +380,7 @@ priv fn drain_host_events(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { SmHos
             SmHost.hud_arm_listen()
             SmHost.asr_begin(ev_gen)
             refresh_targets(mut s)
+            sync_menu_icon(s)
         } else if ev_kind == EV_TRIGGER_CANCEL {
             s.is_listening = false
             if ev_gen == s.session_gen && s.session_active {
@@ -195,12 +389,14 @@ priv fn drain_host_events(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { SmHos
                 SmHost.asr_cancel(ev_gen)
                 SmHost.hud_cancel()
             }
+            sync_menu_icon(s)
         } else if ev_kind == EV_TRIGGER_UP {
             s.is_listening = false
             if ev_gen == s.session_gen && s.session_active && !s.session_snapped {
                 s.session_active = false
                 SmHost.asr_end_flush(ev_gen)
             }
+            sync_menu_icon(s)
         } else if ev_kind == EV_ASR_PARTIAL {
             if ev_gen != s.session_gen || !s.session_active || s.session_snapped { continue }
             let dec = evaluate_incremental(text, s.apps, s.windows)
@@ -219,17 +415,17 @@ priv fn drain_host_events(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { SmHos
                         if i > 0u64 { sec.push(", ") }
                         sec.push(top[i].app_name)
                     }
-                    let p_b = str_bytes(prefix)
-                    let s_b = str_bytes(sec)
-                    SmHost.hud_update_partial(p_b.items.view_of(), s_b.items.view_of())
+                    let pb = str_bytes(prefix)
+                    let sb = str_bytes(sec)
+                    SmHost.hud_update_partial(pb.items.view_of(), sb.items.view_of())
                     s.last_event = "Hearing \"$prefix\"..."
                     s.last_snapped = false
                 }
                 .None => {
                     let lower = to_lower_ascii(text)
-                    let l_b = str_bytes(lower)
-                    let e_b = str_bytes("")
-                    SmHost.hud_update_partial(l_b.items.view_of(), e_b.items.view_of())
+                    let lb = str_bytes(lower)
+                    let eb = str_bytes("")
+                    SmHost.hud_update_partial(lb.items.view_of(), eb.items.view_of())
                     s.last_event = "Hearing \"$lower\"..."
                     s.last_snapped = false
                 }
@@ -247,25 +443,70 @@ priv fn drain_host_events(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { SmHos
                     let clean = text.trim()
                     log_line("nomatch text=\"$clean\" ms=$elapsed")
                     if !clean.is_empty() || elapsed >= 400u64 {
-                        let c_b = str_bytes(clean)
-                        SmHost.hud_no_match(c_b.items.view_of())
+                        let cb = str_bytes(clean)
+                        SmHost.hud_no_match(cb.items.view_of())
                         s.last_event = if clean.is_empty() { "No speech detected" } else { "No match for \"$clean\"" }
                         s.last_snapped = false
                     } else {
                         SmHost.hud_cancel()
                     }
+                    sync_menu_icon(s)
                 }
             }
+        } else if ev_kind == EV_FOCUS_CHANGED {
+            sync_today_clock(mut s)
+            let cols = text.split("\t")
+            let app = if cols.len() >= 1u64 { cols[0].clone() } else { "" }
+            let bid = if cols.len() >= 2u64 { cols[1].clone() } else { "" }
+            let bp  = if cols.len() >= 3u64 { cols[2].clone() } else { "" }
+            let cont = SmHost.continuous_ms()
+            match focus_on_changed(mut s.active_focus, app, bid, bp, ev_arg, s.now_sec, ev_gen, cont, s.today_ymd, s.today_end_sec, s.cfg.focus_scope, s.cfg.ignored_apps) {
+                .Some(sess) => { commit_focus_session(mut s, sess) }
+                .None => {}
+            }
+            if s.show_window && s.active_tab == .Activity { recompute_analytics(mut s) }
+            sync_menu_icon(s)
+        } else if ev_kind == EV_SESSION_PAUSED {
+            sync_today_clock(mut s)
+            match focus_on_pause(mut s.active_focus, ev_arg, ev_gen, s.now_sec) {
+                .Some(sess) => { commit_focus_session(mut s, sess) }
+                .None => {}
+            }
+            if s.show_window && s.active_tab == .Activity { recompute_analytics(mut s) }
+            sync_menu_icon(s)
+        } else if ev_kind == EV_SESSION_RESUMED {
+            sync_today_clock(mut s)
+            let cols = text.split("\t")
+            let app = if cols.len() >= 1u64 { cols[0].clone() } else { "" }
+            let bid = if cols.len() >= 2u64 { cols[1].clone() } else { "" }
+            let bp  = if cols.len() >= 3u64 { cols[2].clone() } else { "" }
+            let cont = SmHost.continuous_ms()
+            focus_on_resume(mut s.active_focus, app, bid, bp, ev_arg, s.now_sec, ev_gen, cont, s.today_ymd, s.today_end_sec, s.cfg.focus_scope, s.cfg.ignored_apps)
+            if s.show_window && s.active_tab == .Activity { recompute_analytics(mut s) }
+            sync_menu_icon(s)
+        } else if ev_kind == EV_MENU_TOGGLE_FOCUS_PAUSE {
+            let user_paused = (s.active_focus.pause_reason & PAUSE_USER) != 0i32
+            SmHost.set_focus_paused_manual(if user_paused { 0i32 } else { 1i32 })
         } else if ev_kind == EV_MENU_HISTORY {
-            open_window(mut s, false, .History)
+            open_window(mut s, false, .Activity)
         } else if ev_kind == EV_MENU_SETTINGS {
-            open_window(mut s, false, .Settings)
+            open_window(mut s, false, .Trigger)
         } else if ev_kind == EV_MENU_PREVIEW {
             SmHost.hud_preview()
         } else if ev_kind == EV_MENU_RELOAD {
             refresh_targets(mut s)
+            refresh_audio_devices(mut s)
         } else if ev_kind == EV_MENU_QUIT {
+            let u = SmHost.now_ms()
+            sync_today_clock(mut s)
+            match focus_on_pause(mut s.active_focus, PAUSE_USER, u, s.now_sec) {
+                .Some(sess) => { commit_focus_session(mut s, sess) }
+                .None => {}
+            }
             cmds.quit()
+        } else if ev_kind == EV_AUDIO_CHANGED {
+            refresh_audio_devices(mut s)
+            sync_perms(mut s)
         } else if ev_kind == EV_PERM_CHANGED {
             sync_perms(mut s)
         } else if ev_kind == EV_ENGINE_READY {
@@ -276,19 +517,38 @@ priv fn drain_host_events(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { SmHos
         } else if ev_kind == EV_MODEL_STATE {
             s.model_status = ev_arg
             s.model_progress = ev_gen.to_i32()
-            s.model_note = text.clone()
+            s.model_note = text
             sync_perms(mut s)
+        } else if ev_kind == EV_KEY_CAPTURE_PREVIEW {
+            s.capture_preview = text
+            s.capture_error = ""
+        } else if ev_kind == EV_KEY_CAPTURE_REJECTED {
+            s.capture_error = text
         } else if ev_kind == EV_KEY_CAPTURED {
             s.capturing_key = false
+            s.capture_preview = ""
+            s.capture_error = ""
             if ev_arg >= 0i32 {
-                let kind = ev_arg & 0xFFi32
-                let kc = (ev_arg >> 8) & 0xFFFFi32
-                s.cfg.hotkey_kind = kind
-                s.cfg.hotkey_keycode = kc
-                s.cfg.hotkey_mods = ev_gen.to_u32()
-                s.cfg.hotkey_label = text.clone()
+                let target = (ev_arg >> 28) & 0xF
+                let bkind = (ev_arg >> 24) & 0xF
+                let side_code = (ev_arg >> 20) & 0xF
+                let kc = ev_arg & 0xFFFF
+                let mods_u = ev_gen.to_u32()
+                let side_s = if side_code == SIDE_LEFT { "left" } else if side_code == SIDE_RIGHT { "right" } else { "either" }
+                let mod_list: Vec<str> = []
+                if bkind == BIND_KEY {
+                    if (mods_u & MOD_CTRL) != 0u32 { mod_list.push("Ctrl") }
+                    if (mods_u & MOD_ALT) != 0u32 { mod_list.push("Alt") }
+                    if (mods_u & MOD_SHIFT) != 0u32 { mod_list.push("Shift") }
+                    if (mods_u & MOD_META) != 0u32 { mod_list.push("Meta") }
+                }
+                let spec = KeybindSpec { key: text, side: side_s, mods: mod_list, platform: "macos", platform_code: kc }
+                if target == CAPTURE_CANCEL {
+                    s.cfg.cancel_key = spec
+                } else {
+                    s.cfg.hotkey = spec
+                }
                 persist_cfg(mut s)
-                log_line("hotkey_captured label=\"$text\"")
             }
         } else if ev_kind == EV_TARGETS_CHANGED {
             refresh_targets(mut s)
@@ -296,27 +556,38 @@ priv fn drain_host_events(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { SmHos
     }
 }
 
+priv fn seed_daily_from_history(mut s: AppState) needs { SmHost, std.sys.Fs } {
+    if !s.daily.days.is_empty() || s.history.is_empty() { return }
+    for e in s.history {
+        let ymd: u32 = 0u32
+        let ds: u64 = 0u64
+        let de: u64 = 0u64
+        SmHost.local_day(e.ts_sec, 0i32, mut ymd, mut ds, mut de)
+        daily_record_summon(mut s.daily, ymd, e.app, e.midword, e.elapsed_ms)
+    }
+    let _ = save_daily_store(s.data_dir, s.daily)
+}
+
 priv fn run_bench_wav(wav_path: str, expected: str) -> u8 needs { SmHost, std.sys.Stdio } {
     let samples = Vec.filled<f32>(16000u64 * 12u64, 0.0)
-    let wp_b = str_bytes(wav_path)
-    let count = SmHost.wav_read_16k_mono(wp_b.items.view_of(), mut samples.items.slice_mut(0u64, samples.len()))
+    let wpb = str_bytes(wav_path)
+    let count = SmHost.wav_read_16k_mono(wpb.items.view_of(), mut samples.items.slice_mut(0u64, samples.len()))
     if count <= 0i32 {
         std.sys.Stdio.eprintln("error: failed to load 16kHz mono s16le WAV: $wav_path")
         return 2u8
     }
     let total_samples = count.to_u64()
     let audio_ms = total_samples / 16u64
-
     let data_dir = get_data_dir()
     let model_dir = "$data_dir/model"
-    let md_b = str_bytes(model_dir)
-    let rec = SmHost.asr_create(md_b.items.view_of())
+    let mdb = str_bytes(model_dir)
+    let rec = SmHost.asr_create(mdb.items.view_of())
     if rec == 0u64 {
         std.sys.Stdio.eprintln("error: failed to create sherpa-onnx recognizer at $model_dir")
         return 1u8
     }
     defer SmHost.asr_destroy(rec)
-    let vocab = SmHost.asr_vocab_count(md_b.items.view_of())
+    let vocab = SmHost.asr_vocab_count(mdb.items.view_of())
 
     let tsv_buf = Vec.filled<u8>(131072u64, 0u8)
     let tsv_n = SmHost.scan_targets(mut tsv_buf.items.slice_mut(0u64, tsv_buf.len()))
@@ -335,7 +606,6 @@ priv fn run_bench_wav(wav_path: str, expected: str) -> u8 needs { SmHost, std.sy
     let snapped_reason: str = ""
 
     stdout_str("BENCH audio_ms=$audio_ms vocab=$vocab apps=${apps.len()}\n")
-
     while off < total_samples {
         let end = if off + chunk_sz < total_samples { off + chunk_sz } else { total_samples }
         let dec_ms: f64 = 0.0
@@ -355,9 +625,7 @@ priv fn run_bench_wav(wav_path: str, expected: str) -> u8 needs { SmHost, std.sy
                 .Candidates { prefix, top } => {
                     stdout_str("  t=${at_ms}ms text=\"$txt\" -> cands($prefix:${top.len()})\n")
                 }
-                .None => {
-                    stdout_str("  t=${at_ms}ms text=\"$txt\" -> none\n")
-                }
+                .None => { stdout_str("  t=${at_ms}ms text=\"$txt\" -> none\n") }
             }
         }
         off = end
@@ -368,7 +636,6 @@ priv fn run_bench_wav(wav_path: str, expected: str) -> u8 needs { SmHost, std.sy
         stdout_str("RESULT: SUMMON app=\"$snapped_name\" at=${snapped_at}ms/${audio_ms}ms reason=$snapped_reason pass=$ok\n")
         return if ok { 0u8 } else { 1u8 }
     }
-
     let fn_n = SmHost.asr_flush(rec, stream, mut text_buf.items.slice_mut(0u64, text_buf.len()))
     let final_txt = buf_to_str(text_buf, fn_n)
     match evaluate_final(final_txt, apps, wins) {
@@ -399,43 +666,78 @@ pub fn main() -> u8 {
                 expected = args[i + 1u64].clone()
                 i += 2u64
             } else if args[i] == "--version" {
-                stdout_str("summon 0.3.0\n")
+                stdout_str("summon 0.4.0\n")
                 return 0u8
             } else {
                 i += 1u64
             }
         }
+        if !wav_path.is_empty() { return run_bench_wav(wav_path, expected) }
 
-        if !wav_path.is_empty() {
-            return run_bench_wav(wav_path, expected)
-        }
-
-        if SmHost.init() == 0i32 {
-            return 1u8
-        }
+        if SmHost.init() == 0i32 { return 1u8 }
         defer SmHost.shutdown()
 
         let data_dir = get_data_dir()
         let cfg = load_config(data_dir)
         cfg.launch_at_login = SmHost.get_launch_at_login() != 0i32
         let history = load_history(data_dir)
-        let stats = compute_stats(history)
+        let daily = load_daily_store(data_dir)
+
+        let now_s = SmHost.unix_sec()
+        let min_ymd: u32 = 0u32
+        let tmp_ds: u64 = 0u64
+        let tmp_de: u64 = 0u64
+        SmHost.local_day(now_s, -90i32, mut min_ymd, mut tmp_ds, mut tmp_de)
+        let focus_sessions = load_focus_sessions(data_dir, min_ymd)
 
         let wake_fd = SmHost.wake_fd()
         let state = AppState {
             data_dir
             cfg
             history
-            stats
-            now_sec: SmHost.unix_sec()
+            daily
+            focus_sessions
+            now_sec: now_s
         }
+
+        // Crash recovery for any interrupted open focus session
+        match load_live_checkpoint(state.data_dir) {
+            .Some(cp) => {
+                commit_focus_session(mut state, FocusSession {
+                    start_ts_sec: cp.start_ts_sec
+                    end_ts_sec: cp.last_ts_sec
+                    duration_ms: cp.active_ms
+                    ymd: cp.day_ymd
+                    app: cp.app
+                    bundle_id: cp.bundle_id
+                    via_summon: cp.via_summon
+                    summon_ts_sec: cp.summon_ts_sec
+                    end_reason: END_CRASH_RECOVER
+                })
+            }
+            .None => {}
+        }
+
+        seed_daily_from_history(mut state)
         apply_config_to_host(state.cfg)
         refresh_targets(mut state)
+        refresh_audio_devices(mut state)
         sync_perms(mut state)
+        recompute_analytics(mut state)
 
         let runner = ui.app.Runner.open<WinId, Msg>()
         defer runner.close()
         runner.set_quit_policy(.Explicit)
+
+        let glass_knobs = ui.GlassKnobs {
+            glass_opacity: 1.0
+            frost_opacity: 0.42
+            tint_alpha: 0.62
+            corner_radius: 0.0
+            tint_rgb: 0x0A0B0Fu32
+            style: ui.GlassStyle.Regular
+            appearance: ui.GlassAppearance.Dark
+        }
 
         loop {
             let keep = runner.next(
@@ -446,8 +748,9 @@ pub fn main() -> u8 {
                         "Summon",
                         ui.app.WindowSpec {
                             kind: .Standard {
-                                initial_size: ui.Size.new(760.0, 620.0)
-                                min: .Some(ui.Size.new(720.0, 580.0))
+                                initial_size: ui.Size.new(820.0, 690.0)
+                                min: .Some(ui.Size.new(760.0, 620.0))
+                                toolbar: .Unified { sidebar_w: 0.0 }
                                 close: .Ask
                                 visible: s.show_window
                             }
@@ -455,19 +758,16 @@ pub fn main() -> u8 {
                         }
                     )
                     sh.on_close(Msg.CloseWindow)
-                    if wake_fd >= 0i32 {
-                        sh.fd(wake_fd, Msg.HostWake)
-                    }
-                    let poll_ns: i64 = if !s.was_ready || s.show_window || s.model_status == MODEL_DOWNLOADING {
-                        500_000_000i64
+                    if wake_fd >= 0i32 { sh.fd(wake_fd, Msg.HostWake) }
+                    let active_timer = s.active_focus.state == .Tracking || s.active_focus.state == .Pending
+                    let poll_ns: i64 = if !s.was_ready || s.show_window || active_timer || s.model_status == MODEL_DOWNLOADING {
+                        1_000_000_000i64
                     } else {
                         5_000_000_000i64
                     }
                     sh.every("perm", std.time.Duration { ns: poll_ns }, Msg.PermTick)
                 },
-                { _wid, s, mut v =>
-                    draw_app(s, mut v)
-                },
+                { _wid, s, mut v => draw_app(s, mut v) },
                 { mut s, move msg, mut cmds =>
                     match move msg {
                         .HostWake => { drain_host_events(mut s, mut cmds) }
@@ -475,25 +775,23 @@ pub fn main() -> u8 {
                         .CloseWindow => {
                             if s.capturing_key {
                                 s.capturing_key = false
+                                s.capture_preview = ""
+                                s.capture_error = ""
                                 SmHost.cancel_key_capture()
                             }
                             s.confirm_clear = false
+                            s.menu_preview_state = -1i32
                             s.show_window = false
                             SmHost.set_dock_visible(0i32)
-                            log_line("window_closed")
                         }
-                        .SwitchHistory => {
-                            s.active_tab = .History
+                        .SetTab { tab } => {
+                            s.active_tab = tab
                             s.confirm_clear = false
-                            s.now_sec = SmHost.unix_sec()
+                            s.menu_preview_state = -1i32
+                            if tab == .Activity { recompute_analytics(mut s) }
+                            if tab == .Trigger { refresh_audio_devices(mut s) }
                         }
-                        .SwitchSettings => {
-                            s.active_tab = .Settings
-                            s.confirm_clear = false
-                        }
-                        .OpenSetup => {
-                            s.onboarding_mode = true
-                        }
+                        .OpenSetup => { s.onboarding_mode = true }
                         .FinishSetup => {
                             s.cfg.did_complete_setup = true
                             s.onboarding_mode = false
@@ -502,64 +800,96 @@ pub fn main() -> u8 {
                                 s.show_window = false
                                 SmHost.set_dock_visible(0i32)
                             } else {
-                                s.active_tab = .History
+                                s.active_tab = .Activity
+                                recompute_analytics(mut s)
                             }
                         }
                         .AllowMic => { SmHost.request_mic() }
                         .AllowAx => { SmHost.request_ax() }
                         .RevealApp => { SmHost.reveal_app() }
                         .RetryModel => { SmHost.start_model_download() }
-                        .PreviewHud => { SmHost.hud_preview() }
-                        .ClearHistory => {
+                        .PreviewHud => {
+                            if s.cfg.hud_pos != HUD_POS_NONE { SmHost.hud_preview() }
+                        }
+                        .SetRange { range } => {
+                            s.active_range = range
+                            recompute_analytics(mut s)
+                        }
+                        .SetAppSort { by_summons } => {
+                            s.sort_by_summons = by_summons
+                            recompute_analytics(mut s)
+                        }
+                        .SetTimelineFilter { filter } => { s.timeline_filter = filter }
+                        .ToggleShowAllApps => { s.show_all_apps = !s.show_all_apps }
+                        .ToggleFocusPause => {
+                            let user_paused = (s.active_focus.pause_reason & PAUSE_USER) != 0i32
+                            SmHost.set_focus_paused_manual(if user_paused { 0i32 } else { 1i32 })
+                        }
+                        .ClearActivity => {
                             if !s.confirm_clear {
                                 s.confirm_clear = true
                             } else {
                                 s.confirm_clear = false
                                 s.history = []
-                                s.stats = compute_stats(s.history)
-                                let err = clear_history_file(s.data_dir)
-                                if !err.is_empty() {
-                                    log_line("clear_history_err: $err")
-                                }
+                                s.focus_sessions = []
+                                s.daily = DailyStore {}
+                                let _ = clear_history_file(s.data_dir)
+                                let _ = clear_focus_file(s.data_dir)
+                                let _ = save_daily_store(s.data_dir, s.daily)
+                                clear_live_checkpoint(s.data_dir)
+                                recompute_analytics(mut s)
                             }
                         }
-                        .SetModeHold => {
-                            s.cfg.hotkey_mode = MODE_HOLD
+                        .StartCapture { target } => {
+                            s.capturing_key = true
+                            s.capture_target = target
+                            s.capture_preview = ""
+                            s.capture_error = ""
+                            SmHost.begin_key_capture_target(target)
+                        }
+                        .CancelCapture => {
+                            s.capturing_key = false
+                            s.capture_preview = ""
+                            s.capture_error = ""
+                            SmHost.cancel_key_capture()
+                        }
+                        .SetKeySide { side } => {
+                            s.cfg.hotkey.side = if side == SIDE_LEFT { "left" } else if side == SIDE_RIGHT { "right" } else { "either" }
                             persist_cfg(mut s)
                         }
-                        .SetModeDoubleTap => {
-                            s.cfg.hotkey_mode = MODE_DOUBLE_TAP
+                        .SetHotkeyMode { mode } => {
+                            s.cfg.hotkey_mode = mode
                             persist_cfg(mut s)
                         }
-                        .SetHotkeyKind { kind } => {
-                            if s.capturing_key {
-                                s.capturing_key = false
-                                SmHost.cancel_key_capture()
+                        .ResetCancelKey => {
+                            s.cfg.cancel_key = KeybindSpec { key: "Escape", side: "either" }
+                            persist_cfg(mut s)
+                        }
+                        .SetAudioMode { mode } => {
+                            s.cfg.audio_input_mode = mode
+                            persist_cfg(mut s)
+                        }
+                        .SelectAudioDevice { ix } => {
+                            let u = ix.to_u64()
+                            if u < s.audio_devices.len() {
+                                s.cfg.audio_input_mode = AUDIO_INPUT_DEVICE
+                                s.cfg.audio_device_uid = s.audio_devices[u].uid.clone()
+                                persist_cfg(mut s)
                             }
-                            s.cfg.hotkey_kind = kind
-                            s.cfg.hotkey_keycode = -1i32
-                            s.cfg.hotkey_mods = 0u32
-                            s.cfg.hotkey_label = ""
-                            persist_cfg(mut s)
                         }
-                        .ToggleCapture => {
-                            if s.capturing_key {
-                                s.capturing_key = false
-                                SmHost.cancel_key_capture()
-                            } else {
-                                s.capturing_key = true
-                                SmHost.begin_key_capture()
-                            }
+                        .SetWarmPolicy { policy } => {
+                            s.cfg.audio_warm_policy = policy
+                            persist_cfg(mut s)
                         }
                         .SetHudPos { pos } => {
                             s.cfg.hud_pos = pos
                             persist_cfg(mut s)
-                            SmHost.hud_preview()
+                            if pos != HUD_POS_NONE { SmHost.hud_preview() }
                         }
                         .SetRim { mat } => {
                             s.cfg.rim_mat = mat
                             persist_cfg(mut s)
-                            SmHost.hud_preview()
+                            if s.cfg.hud_pos != HUD_POS_NONE { SmHost.hud_preview() }
                         }
                         .SetCustomColor { ix } => {
                             let (cr, cg, cb) = swatch_rgb(ix)
@@ -568,30 +898,74 @@ pub fn main() -> u8 {
                             s.cfg.custom_g = cg
                             s.cfg.custom_b = cb
                             persist_cfg(mut s)
-                            SmHost.hud_preview()
+                            if s.cfg.hud_pos != HUD_POS_NONE { SmHost.hud_preview() }
                         }
                         .SetGlow { ix } => {
                             s.cfg.glow_gain = glow_value(ix)
                             persist_cfg(mut s)
-                            SmHost.hud_preview()
+                            if s.cfg.hud_pos != HUD_POS_NONE { SmHost.hud_preview() }
+                        }
+                        .PreviewMenuState { state } => {
+                            s.menu_preview_state = if s.menu_preview_state == state { -1i32 } else { state }
+                        }
+                        .ToggleMenuRing => {
+                            s.cfg.menu_show_ring = !s.cfg.menu_show_ring
+                            persist_cfg(mut s)
+                        }
+                        .SetMenuRingStyle { style } => {
+                            s.cfg.menu_ring_style = style
+                            persist_cfg(mut s)
+                        }
+                        .ToggleMenuTimer => {
+                            s.cfg.menu_show_timer = !s.cfg.menu_show_timer
+                            persist_cfg(mut s)
                         }
                         .ToggleLaunchAtLogin => {
                             let next = !s.cfg.launch_at_login
                             s.cfg.launch_at_login = next
                             SmHost.set_launch_at_login(if next { 1i32 } else { 0i32 })
                             let err = save_config(s.data_dir, s.cfg)
-                            if !err.is_empty() {
-                                log_line("save_config_err: $err")
-                            }
+                            if !err.is_empty() { log_line("save_config_err: $err") }
                         }
-                        .ToggleWarmMic => {
-                            let next = !s.cfg.warm_mic
-                            s.cfg.warm_mic = next
+                        .SetFocusScope { scope } => {
+                            s.cfg.focus_scope = scope
+                            if scope == FOCUS_SCOPE_OFF {
+                                let u = SmHost.now_ms()
+                                sync_today_clock(mut s)
+                                match focus_on_pause(mut s.active_focus, PAUSE_USER, u, s.now_sec) {
+                                    .Some(sess) => { commit_focus_session(mut s, sess) }
+                                    .None => {}
+                                }
+                                s.active_focus.state = .Off
+                            } else if scope == FOCUS_SCOPE_ALL && s.active_focus.state != .Tracking && s.active_focus.state != .Paused {
+                                let pid: i32 = 0i32
+                                let abuf = Vec.filled<u8>(512u64, 0u8)
+                                let an = SmHost.frontmost_app(mut pid, mut abuf.items.slice_mut(0u64, abuf.len()))
+                                let cols = buf_to_str(abuf, an).split("\t")
+                                let app = if cols.len() >= 1u64 { cols[0].clone() } else { "" }
+                                let bid = if cols.len() >= 2u64 { cols[1].clone() } else { "" }
+                                let bp  = if cols.len() >= 3u64 { cols[2].clone() } else { "" }
+                                sync_today_clock(mut s)
+                                let u = SmHost.now_ms()
+                                let c = SmHost.continuous_ms()
+                                let _ = focus_on_changed(mut s.active_focus, app, bid, bp, pid, s.now_sec, u, c, s.today_ymd, s.today_end_sec, scope, s.cfg.ignored_apps)
+                            }
+                            persist_cfg(mut s)
+                            recompute_analytics(mut s)
+                        }
+                        .SetIdleTimeout { sec } => {
+                            s.cfg.idle_timeout_sec = sec
                             persist_cfg(mut s)
                         }
                     }
                 }
             )
+            if state.show_window && !state.glass_applied {
+                let applied = runner.with_window(WinId.Main) { mut w =>
+                    let _ = w.set_glass(glass_knobs)
+                }
+                if applied { state.glass_applied = true }
+            }
             if !state.dock_synced {
                 state.dock_synced = true
                 SmHost.set_dock_visible(if state.show_window { 1i32 } else { 0i32 })

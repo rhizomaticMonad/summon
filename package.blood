@@ -1,6 +1,6 @@
 Package {
     name: "summon"
-    version: "0.3.0"
+    version: "0.4.0"
     entry: "summon.main"
     caps: [.Clock, .Env, .Fs, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Stdio]
@@ -19,6 +19,9 @@ Package {
                 "Metal",
                 "QuartzCore",
                 "CoreVideo",
+                "CoreAudio",
+                "AudioToolbox",
+                "IOKit",
             ]
         }
     }

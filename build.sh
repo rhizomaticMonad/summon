@@ -13,7 +13,7 @@ if [ -z "$BLOOD" ] || [ ! -x "$BLOOD" ]; then
   exit 1
 fi
 
-VERSION="0.3.0"
+VERSION="0.4.0"
 SHERPA_VERSION="2.0.4"
 SHERPA_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/v${SHERPA_VERSION}/sherpa-onnx-v${SHERPA_VERSION}-osx-arm64-shared-no-tts-lib.tar.bz2"
 SHERPA_SHA256="2862e2cbd00c5a94e1a939b48f56b9d15f3a7361535e63deb92937d1928539b5"
@@ -95,7 +95,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
   <key>CFBundleName</key><string>Summon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-  <key>CFBundleVersion</key><string>4</string>
+  <key>CFBundleVersion</key><string>5</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>

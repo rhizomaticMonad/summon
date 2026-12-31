@@ -1,0 +1,1028 @@
+namespace summon
+
+// Focus timer scope options
+pub const FOCUS_SCOPE_SUMMONED: i32 = 0i32 // Default: track sessions started with Summon
+pub const FOCUS_SCOPE_ALL: i32      = 1i32 // Track every app switch (tagging summoned sessions)
+pub const FOCUS_SCOPE_OFF: i32      = 2i32 // Focus timer disabled
+
+// Focus session end reasons
+pub const END_SWITCH: i32          = 0i32
+pub const END_SLEEP: i32           = 1i32
+pub const END_SCREEN_SLEEP: i32    = 2i32
+pub const END_LOCK: i32            = 3i32
+pub const END_SCREENSAVER: i32     = 4i32
+pub const END_RESIGN: i32          = 5i32
+pub const END_IDLE: i32            = 6i32
+pub const END_USER_PAUSE: i32      = 7i32
+pub const END_LID_CLOSED: i32      = 8i32
+pub const END_MIDNIGHT: i32        = 9i32
+pub const END_QUIT: i32            = 10i32
+pub const END_CRASH_RECOVER: i32   = 11i32
+
+// Anti-flutter & sleep-gap constants
+pub const MIN_SESSION_MS: u64    = 2000u64
+pub const COALESCE_GAP_MS: u64   = 3000u64
+pub const SLEEP_GAP_MS: u64      = 3000u64
+pub const FREEZE_STEP_MS: u64    = 15000u64
+pub const CHECKPOINT_EVERY_MS: u64 = 30000u64
+
+@derive(Copy, Eq)
+pub enum FocusState {
+    Off
+    Idle
+    Pending
+    Tracking
+    Paused
+}
+
+@derive(Copy, Eq)
+pub enum TimeRange {
+    Today
+    Days7
+    Days30
+    All
+}
+
+@derive(Copy, Eq)
+pub enum DeltaKind {
+    None
+    New
+    Value
+}
+
+@derive(Copy)
+pub struct PeriodDelta {
+    pub kind: DeltaKind = .None
+    pub diff_i64: i64 = 0i64
+    pub pct_i32: i32 = 0i32
+}
+
+pub struct PendingSummon {
+    pub active: bool = false
+    pub ts_sec: u64 = 0u64
+    pub uptime_ms: u64 = 0u64
+    pub app: str = ""
+    pub kind: i32 = 0i32
+    pub midword: bool = false
+}
+
+pub struct ActiveFocus {
+    pub state: FocusState = .Idle
+    pub pause_reason: i32 = 0i32
+    pub app: str = ""
+    pub bundle_id: str = ""
+    pub bundle_path: str = ""
+    pub pid: i32 = 0i32
+    pub start_ts_sec: u64 = 0u64
+    pub start_uptime_ms: u64 = 0u64
+    pub last_tick_uptime_ms: u64 = 0u64
+    pub last_tick_cont_ms: u64 = 0u64
+    pub last_tick_ts_sec: u64 = 0u64
+    pub active_ms: u64 = 0u64
+    pub via_summon: bool = false
+    pub summon_ts_sec: u64 = 0u64
+    pub continued: bool = false
+    pub day_ymd: u32 = 0u32
+    pub day_end_sec: u64 = 0u64
+    pub last_checkpoint_ms: u64 = 0u64
+    pub last_committed_app: str = ""
+    pub last_committed_end_uptime_ms: u64 = 0u64
+    pub had_pause_since_commit: bool = false
+    pub pending_summon: PendingSummon = PendingSummon {}
+}
+
+@derive(std.Json)
+pub struct FocusSession {
+    pub start_ts_sec: u64 = 0u64
+    pub end_ts_sec: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub ymd: u32 = 0u32
+    pub app: str = ""
+    pub bundle_id: str = ""
+    pub via_summon: bool = false
+    pub summon_ts_sec: u64 = 0u64
+    pub continued: bool = false
+    pub end_reason: i32 = 0i32
+}
+
+@derive(std.Json)
+pub struct LiveCheckpoint {
+    pub app: str = ""
+    pub bundle_id: str = ""
+    pub start_ts_sec: u64 = 0u64
+    pub last_ts_sec: u64 = 0u64
+    pub active_ms: u64 = 0u64
+    pub via_summon: bool = false
+    pub summon_ts_sec: u64 = 0u64
+    pub day_ymd: u32 = 0u32
+}
+
+@derive(std.Json)
+pub struct DailyAppStats {
+    pub app: str = ""
+    pub bundle_id: str = ""
+    pub focus_ms: u64 = 0u64
+    pub focus_sessions: u64 = 0u64
+    pub summoned_sessions: u64 = 0u64
+    pub summoned_focus_ms: u64 = 0u64
+    pub summons: u64 = 0u64
+    pub midword_summons: u64 = 0u64
+    pub snap_ms_sum: u64 = 0u64
+    pub snap_ms_count: u64 = 0u64
+    pub fastest_snap_ms: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct DailyBucket {
+    pub ymd: u32 = 0u32
+    pub total_focus_ms: u64 = 0u64
+    pub total_sessions: u64 = 0u64
+    pub total_summons: u64 = 0u64
+    pub total_midword: u64 = 0u64
+    pub snap_ms_sum: u64 = 0u64
+    pub snap_ms_count: u64 = 0u64
+    pub fastest_snap_ms: u64 = 0u64
+    pub apps: Vec<DailyAppStats> = []
+}
+
+@derive(std.Json)
+pub struct DailyStore {
+    pub version: u32 = 1u32
+    pub days: Vec<DailyBucket> = []
+}
+
+pub struct AppAnalyticsRow {
+    pub app: str = ""
+    pub bundle_path: str = ""
+    pub focus_ms: u64 = 0u64
+    pub summoned_focus_ms: u64 = 0u64
+    pub summons: u64 = 0u64
+    pub share_pct: u64 = 0u64
+    pub delta_ms_i64: i64 = 0i64
+    pub delta_is_new: bool = false
+    pub is_live: bool = false
+}
+
+pub struct RangeBar {
+    pub label: str = ""
+    pub focus_ms: u64 = 0u64
+    pub summons: u64 = 0u64
+    pub is_current: bool = false
+}
+
+pub struct RangeAnalytics {
+    pub range: TimeRange = .Today
+    pub compare_label: str = "vs yesterday"
+    pub total_focus_ms: u64 = 0u64
+    pub total_sessions: u64 = 0u64
+    pub total_summons: u64 = 0u64
+    pub total_midword: u64 = 0u64
+    pub avg_session_ms: u64 = 0u64
+    pub avg_snap_ms: u64 = 0u64
+    pub fastest_snap_ms: u64 = 0u64
+    pub unique_apps: u64 = 0u64
+    pub focus_delta: PeriodDelta = PeriodDelta {}
+    pub summon_delta: PeriodDelta = PeriodDelta {}
+    pub session_delta: PeriodDelta = PeriodDelta {}
+    pub snap_delta: PeriodDelta = PeriodDelta {}
+    pub bars: Vec<RangeBar> = []
+    pub bar_max_ms: u64 = 1u64
+    pub bar_avg_ms: u64 = 0u64
+    pub apps: Vec<AppAnalyticsRow> = []
+}
+
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn is_system_ignored_focus(app_lower: str, ignored_apps: Vec<str>) -> bool {
+    if app_lower.is_empty() || app_lower == "summon" || app_lower == "loginwindow"
+        || app_lower == "screensaverengine" || app_lower == "securityagent"
+        || app_lower == "coreservicesuiagent" || app_lower == "usernotificationcenter" {
+        return true
+    }
+    for ig in ignored_apps {
+        if to_lower_ascii(ig.trim()) == app_lower { return true }
+    }
+    false
+}
+
+priv fn pause_mask_to_end_reason(mask: i32) -> i32 {
+    if (mask & PAUSE_SLEEP) != 0i32 { return END_SLEEP }
+    if (mask & PAUSE_LID_CLOSED) != 0i32 { return END_LID_CLOSED }
+    if (mask & PAUSE_SCREEN_SLEEP) != 0i32 { return END_SCREEN_SLEEP }
+    if (mask & PAUSE_SCREEN_LOCK) != 0i32 { return END_LOCK }
+    if (mask & PAUSE_SCREENSAVER) != 0i32 { return END_SCREENSAVER }
+    if (mask & PAUSE_RESIGN) != 0i32 { return END_RESIGN }
+    if (mask & PAUSE_USER) != 0i32 { return END_USER_PAUSE }
+    if (mask & PAUSE_IDLE) != 0i32 { return END_IDLE }
+    END_SWITCH
+}
+
+pub fn pause_reason_text(mask: i32) -> str {
+    if (mask & PAUSE_SLEEP) != 0i32 { return "Asleep" }
+    if (mask & PAUSE_LID_CLOSED) != 0i32 { return "Lid Closed" }
+    if (mask & PAUSE_SCREEN_SLEEP) != 0i32 { return "Screen Off" }
+    if (mask & PAUSE_SCREEN_LOCK) != 0i32 { return "Locked" }
+    if (mask & PAUSE_SCREENSAVER) != 0i32 { return "Screensaver" }
+    if (mask & PAUSE_RESIGN) != 0i32 { return "Switched User" }
+    if (mask & PAUSE_USER) != 0i32 { return "Paused" }
+    if (mask & PAUSE_IDLE) != 0i32 { return "Idle" }
+    ""
+}
+
+priv fn finalize_open(mut f: ActiveFocus, end_ts_sec: u64, end_uptime_ms: u64, end_reason: i32) -> Option<FocusSession> {
+    if f.state != .Tracking && f.state != .Pending {
+        return .None
+    }
+    let dur = f.active_ms
+    if dur < MIN_SESSION_MS || f.app.is_empty() {
+        f.app = ""
+        f.bundle_id = ""
+        f.active_ms = 0u64
+        return .None
+    }
+    let coalesced = !f.had_pause_since_commit
+        && !f.continued
+        && to_lower_ascii(f.last_committed_app) == to_lower_ascii(f.app)
+        && f.last_committed_end_uptime_ms > 0u64
+        && sat_sub(f.start_uptime_ms, f.last_committed_end_uptime_ms) <= COALESCE_GAP_MS
+
+    let sess = FocusSession {
+        start_ts_sec: f.start_ts_sec
+        end_ts_sec: if end_ts_sec >= f.start_ts_sec { end_ts_sec } else { f.start_ts_sec }
+        duration_ms: dur
+        ymd: f.day_ymd
+        app: f.app.clone()
+        bundle_id: f.bundle_id.clone()
+        via_summon: f.via_summon
+        summon_ts_sec: f.summon_ts_sec
+        continued: f.continued || coalesced
+        end_reason
+    }
+    f.last_committed_app = f.app.clone()
+    f.last_committed_end_uptime_ms = end_uptime_ms
+    f.had_pause_since_commit = end_reason != END_SWITCH
+    f.app = ""
+    f.bundle_id = ""
+    f.active_ms = 0u64
+    .Some(sess)
+}
+
+priv fn start_segment(
+    mut f: ActiveFocus,
+    app: str,
+    bundle_id: str,
+    bundle_path: str,
+    pid: i32,
+    ts_sec: u64,
+    uptime_ms: u64,
+    cont_ms: u64,
+    day_ymd: u32,
+    day_end_sec: u64,
+    via_summon: bool,
+    summon_ts_sec: u64,
+    continued: bool,
+) {
+    f.state = if via_summon { .Tracking } else { .Pending }
+    f.pause_reason = 0i32
+    f.app = app.clone()
+    f.bundle_id = bundle_id.clone()
+    f.bundle_path = bundle_path.clone()
+    f.pid = pid
+    f.start_ts_sec = ts_sec
+    f.start_uptime_ms = uptime_ms
+    f.last_tick_uptime_ms = uptime_ms
+    f.last_tick_cont_ms = cont_ms
+    f.last_tick_ts_sec = ts_sec
+    f.active_ms = 0u64
+    f.via_summon = via_summon
+    f.summon_ts_sec = summon_ts_sec
+    f.continued = continued
+    f.day_ymd = day_ymd
+    f.day_end_sec = day_end_sec
+    f.last_checkpoint_ms = uptime_ms
+}
+
+priv fn consume_matching_summon(mut f: ActiveFocus, app: str, uptime_ms: u64) -> (bool, u64) {
+    if !f.pending_summon.active { return (false, 0u64) }
+    let window_ms: u64 = if f.pending_summon.kind == KIND_INSTALLED_APP { 5000u64 } else { 1500u64 }
+    let age = sat_sub(uptime_ms, f.pending_summon.uptime_ms)
+    if age > window_ms {
+        f.pending_summon.active = false
+        return (false, 0u64)
+    }
+    if to_lower_ascii(f.pending_summon.app) == to_lower_ascii(app) {
+        let sts = f.pending_summon.ts_sec
+        f.pending_summon.active = false
+        return (true, sts)
+    }
+    (false, 0u64)
+}
+
+pub fn focus_on_summon(
+    mut f: ActiveFocus,
+    ts_sec: u64,
+    uptime_ms: u64,
+    cont_ms: u64,
+    app: str,
+    bundle_path: str,
+    kind: i32,
+    midword: bool,
+    day_ymd: u32,
+    day_end_sec: u64,
+    scope: i32,
+) {
+    if scope == FOCUS_SCOPE_OFF { return }
+    f.pending_summon = PendingSummon {
+        active: true
+        ts_sec
+        uptime_ms
+        app: app.clone()
+        kind
+        midword
+    }
+    // If Summon targets the already-focused app and we're Idle (Summoned-only mode),
+    // start tracking it immediately without waiting for a focus notification.
+    if f.state == .Idle && !f.app.is_empty() && to_lower_ascii(f.app) == to_lower_ascii(app) {
+        f.pending_summon.active = false
+        start_segment(mut f, app, f.bundle_id.clone(), bundle_path, f.pid, ts_sec, uptime_ms, cont_ms, day_ymd, day_end_sec, true, ts_sec, false)
+    }
+}
+
+pub fn focus_on_changed(
+    mut f: ActiveFocus,
+    app: str,
+    bundle_id: str,
+    bundle_path: str,
+    pid: i32,
+    ts_sec: u64,
+    uptime_ms: u64,
+    cont_ms: u64,
+    day_ymd: u32,
+    day_end_sec: u64,
+    scope: i32,
+    ignored_apps: Vec<str>,
+) -> Option<FocusSession> {
+    if scope == FOCUS_SCOPE_OFF {
+        let done = finalize_open(mut f, ts_sec, uptime_ms, END_SWITCH)
+        f.state = .Off
+        return done
+    }
+    if f.state == .Paused {
+        return .None
+    }
+    let app_lower = to_lower_ascii(app)
+    // Ignore same-app reactivation (e.g. window/space focus within the same active app)
+    if (f.state == .Tracking || f.state == .Pending) && to_lower_ascii(f.app) == app_lower && !app_lower.is_empty() {
+        let (matched, sts) = consume_matching_summon(mut f, app, uptime_ms)
+        if matched && !f.via_summon {
+            f.via_summon = true
+            f.summon_ts_sec = sts
+        }
+        return .None
+    }
+
+    // Advance elapsed time on the old app up to switch moment
+    if f.state == .Tracking || f.state == .Pending {
+        let du = sat_sub(uptime_ms, f.last_tick_uptime_ms)
+        let dc = sat_sub(cont_ms, f.last_tick_cont_ms)
+        if sat_sub(dc, du) <= SLEEP_GAP_MS && du <= FREEZE_STEP_MS {
+            f.active_ms += du
+        }
+    }
+    let closed = finalize_open(mut f, ts_sec, uptime_ms, END_SWITCH)
+
+    if is_system_ignored_focus(app_lower, ignored_apps) {
+        f.state = .Idle
+        f.app = ""
+        f.bundle_id = ""
+        f.bundle_path = ""
+        return closed
+    }
+
+    let (via_summon, sts) = consume_matching_summon(mut f, app, uptime_ms)
+    if scope == FOCUS_SCOPE_SUMMONED && !via_summon {
+        // Record frontmost app name so re-summoning same app starts immediately
+        f.state = .Idle
+        f.app = app.clone()
+        f.bundle_id = bundle_id.clone()
+        f.bundle_path = bundle_path.clone()
+        f.pid = pid
+        return closed
+    }
+
+    start_segment(mut f, app, bundle_id, bundle_path, pid, ts_sec, uptime_ms, cont_ms, day_ymd, day_end_sec, via_summon, sts, false)
+    closed
+}
+
+pub fn focus_on_pause(
+    mut f: ActiveFocus,
+    reason_mask: i32,
+    eff_uptime_ms: u64,
+    ts_sec: u64,
+) -> Option<FocusSession> {
+    f.pause_reason = reason_mask
+    if f.state == .Off { return .None }
+    if f.state == .Tracking || f.state == .Pending {
+        let du = sat_sub(eff_uptime_ms, f.last_tick_uptime_ms)
+        if reason_mask == PAUSE_IDLE {
+            // Backdated idle timestamp: strictly clamp active_ms to last real input!
+            let max_dur = sat_sub(eff_uptime_ms, f.start_uptime_ms)
+            if f.active_ms > max_dur {
+                f.active_ms = max_dur
+            } else if du <= FREEZE_STEP_MS {
+                f.active_ms += du
+            }
+        } else if du <= FREEZE_STEP_MS {
+            f.active_ms += du
+        }
+    }
+    let end_r = pause_mask_to_end_reason(reason_mask)
+    let closed = finalize_open(mut f, ts_sec, eff_uptime_ms, end_r)
+    f.state = .Paused
+    f.had_pause_since_commit = true
+    closed
+}
+
+pub fn focus_on_resume(
+    mut f: ActiveFocus,
+    app: str,
+    bundle_id: str,
+    bundle_path: str,
+    pid: i32,
+    ts_sec: u64,
+    uptime_ms: u64,
+    cont_ms: u64,
+    day_ymd: u32,
+    day_end_sec: u64,
+    scope: i32,
+    ignored_apps: Vec<str>,
+) {
+    f.pause_reason = 0i32
+    if scope == FOCUS_SCOPE_OFF {
+        f.state = .Off
+        return
+    }
+    if scope == FOCUS_SCOPE_SUMMONED {
+        // Never resume an old summoned session after sleep/lock/idle.
+        f.state = .Idle
+        f.app = app.clone()
+        f.bundle_id = bundle_id.clone()
+        f.bundle_path = bundle_path.clone()
+        f.pid = pid
+        return
+    }
+    if is_system_ignored_focus(to_lower_ascii(app), ignored_apps) {
+        f.state = .Idle
+        return
+    }
+    start_segment(mut f, app, bundle_id, bundle_path, pid, ts_sec, uptime_ms, cont_ms, day_ymd, day_end_sec, false, 0u64, false)
+}
+
+pub fn focus_on_tick(
+    mut f: ActiveFocus,
+    ts_sec: u64,
+    uptime_ms: u64,
+    cont_ms: u64,
+    next_day_ymd: u32,
+    next_day_end_sec: u64,
+) -> Option<FocusSession> {
+    if f.state != .Tracking && f.state != .Pending {
+        return .None
+    }
+    let du = sat_sub(uptime_ms, f.last_tick_uptime_ms)
+    let dc = sat_sub(cont_ms, f.last_tick_cont_ms)
+    let sleep_gap = sat_sub(dc, du)
+
+    // Unnotified sleep or SIGSTOP freeze guard
+    if sleep_gap > SLEEP_GAP_MS || du > FREEZE_STEP_MS {
+        let reason = if sleep_gap > SLEEP_GAP_MS { END_SLEEP } else { END_IDLE }
+        let app = f.app.clone()
+        let bid = f.bundle_id.clone()
+        let bp = f.bundle_path.clone()
+        let pid = f.pid
+        let closed = finalize_open(mut f, f.last_tick_ts_sec, f.last_tick_uptime_ms, reason)
+        // Stay idle after sleep gap (user can continue cleanly in All Apps mode on next focus)
+        f.state = .Idle
+        f.app = app
+        f.bundle_id = bid
+        f.bundle_path = bp
+        f.pid = pid
+        return closed
+    }
+
+    f.active_ms += du
+    f.last_tick_uptime_ms = uptime_ms
+    f.last_tick_cont_ms = cont_ms
+    f.last_tick_ts_sec = ts_sec
+
+    if f.state == .Pending && f.active_ms >= MIN_SESSION_MS {
+        f.state = .Tracking
+    }
+
+    // DST-safe local midnight rollover
+    if f.day_end_sec > 0u64 && ts_sec >= f.day_end_sec {
+        let app = f.app.clone()
+        let bid = f.bundle_id.clone()
+        let bp = f.bundle_path.clone()
+        let pid = f.pid
+        let split_ts = f.day_end_sec
+        let closed = finalize_open(mut f, split_ts, uptime_ms, END_MIDNIGHT)
+        start_segment(mut f, app, bid, bp, pid, split_ts, uptime_ms, cont_ms, next_day_ymd, next_day_end_sec, false, 0u64, true)
+        return closed
+    }
+    .None
+}
+
+// -----------------------------------------------------------------------------
+// Daily Store aggregation helpers
+// -----------------------------------------------------------------------------
+priv fn ensure_bucket_ix(mut store: DailyStore, ymd: u32) -> u64 {
+    for i in 0u64..store.days.len() {
+        if store.days[i].ymd == ymd { return i }
+    }
+    store.days.push(DailyBucket { ymd })
+    store.days.len() - 1u64
+}
+
+priv fn ensure_app_ix(mut bucket: DailyBucket, app: str, bundle_id: str) -> u64 {
+    let al = to_lower_ascii(app)
+    for i in 0u64..bucket.apps.len() {
+        if to_lower_ascii(bucket.apps[i].app) == al {
+            if bucket.apps[i].bundle_id.is_empty() && !bundle_id.is_empty() {
+                bucket.apps[i].bundle_id = bundle_id.clone()
+            }
+            return i
+        }
+    }
+    bucket.apps.push(DailyAppStats { app: app.clone(), bundle_id: bundle_id.clone() })
+    bucket.apps.len() - 1u64
+}
+
+pub fn daily_record_focus(mut store: DailyStore, s: FocusSession) {
+    if s.app.is_empty() || s.duration_ms == 0u64 || s.ymd == 0u32 { return }
+    let bi = ensure_bucket_ix(mut store, s.ymd)
+    store.days[bi].total_focus_ms += s.duration_ms
+    if !s.continued {
+        store.days[bi].total_sessions += 1u64
+    }
+    let ai = ensure_app_ix(mut store.days[bi], s.app, s.bundle_id)
+    store.days[bi].apps[ai].focus_ms += s.duration_ms
+    if !s.continued {
+        store.days[bi].apps[ai].focus_sessions += 1u64
+    }
+    if s.via_summon {
+        store.days[bi].apps[ai].summoned_focus_ms += s.duration_ms
+        if !s.continued {
+            store.days[bi].apps[ai].summoned_sessions += 1u64
+        }
+    }
+}
+
+pub fn daily_record_summon(mut store: DailyStore, ymd: u32, app: str, midword: bool, elapsed_ms: u64) {
+    if app.is_empty() || ymd == 0u32 { return }
+    let bi = ensure_bucket_ix(mut store, ymd)
+    store.days[bi].total_summons += 1u64
+    if midword { store.days[bi].total_midword += 1u64 }
+    if elapsed_ms > 0u64 {
+        store.days[bi].snap_ms_sum += elapsed_ms
+        store.days[bi].snap_ms_count += 1u64
+        if store.days[bi].fastest_snap_ms == 0u64 || elapsed_ms < store.days[bi].fastest_snap_ms {
+            store.days[bi].fastest_snap_ms = elapsed_ms
+        }
+    }
+    let ai = ensure_app_ix(mut store.days[bi], app, "")
+    store.days[bi].apps[ai].summons += 1u64
+    if midword { store.days[bi].apps[ai].midword_summons += 1u64 }
+    if elapsed_ms > 0u64 {
+        store.days[bi].apps[ai].snap_ms_sum += elapsed_ms
+        store.days[bi].apps[ai].snap_ms_count += 1u64
+        if store.days[bi].apps[ai].fastest_snap_ms == 0u64 || elapsed_ms < store.days[bi].apps[ai].fastest_snap_ms {
+            store.days[bi].apps[ai].fastest_snap_ms = elapsed_ms
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Period Delta Math & Formatting
+// -----------------------------------------------------------------------------
+pub fn compute_pct_delta(cur: u64, prev: u64, min_prev: u64) -> PeriodDelta {
+    if prev == 0u64 && cur == 0u64 { return PeriodDelta {} }
+    if prev == 0u64 { return PeriodDelta { kind: .New, diff_i64: cur.to_i64() } }
+    let diff = cur.to_i64() - prev.to_i64()
+    if prev < min_prev {
+        return PeriodDelta { kind: .Value, diff_i64: diff }
+    }
+    let raw_pct = (diff * 100i64) / prev.to_i64()
+    let pct = if raw_pct > 999i64 { 999i32 } else if raw_pct < -999i64 { -999i32 } else { raw_pct.to_i32() }
+    PeriodDelta { kind: .Value, diff_i64: diff, pct_i32: pct }
+}
+
+pub fn fmt_duration_ms(ms: u64) -> str {
+    if ms < 1000u64 { return "0s" }
+    let total_s = ms / 1000u64
+    if total_s < 60u64 { return "${total_s}s" }
+    let total_m = total_s / 60u64
+    if total_m < 60u64 { return "${total_m}m" }
+    let h = total_m / 60u64
+    let m = total_m % 60u64
+    if m == 0u64 { return "${h}h" }
+    "${h}h ${m}m"
+}
+
+pub fn fmt_signed_duration_ms(diff_ms: i64) -> str {
+    let abs_ms: u64 = if diff_ms < 0i64 { (-diff_ms).to_u64() } else { diff_ms.to_u64() }
+    if abs_ms < 60_000u64 {
+        let s = abs_ms / 1000u64
+        if s == 0u64 { return "0m" }
+        return if diff_ms < 0i64 { "-${s}s" } else { "+${s}s" }
+    }
+    let body = fmt_duration_ms(abs_ms)
+    if diff_ms < 0i64 { "-$body" } else { "+$body" }
+}
+
+pub fn fmt_focus_delta(d: PeriodDelta, prev_ms: u64) -> str {
+    match d.kind {
+        .None => ""
+        .New => "new"
+        .Value => {
+            if prev_ms >= 900_000u64 && d.pct_i32 >= -300i32 && d.pct_i32 <= 300i32 {
+                if d.diff_i64 > -60_000i64 && d.diff_i64 < 60_000i64 { return "0%" }
+                if d.pct_i32 > 0i32 { "+${d.pct_i32}%" } else { "${d.pct_i32}%" }
+            } else {
+                fmt_signed_duration_ms(d.diff_i64)
+            }
+        }
+    }
+}
+
+pub fn fmt_count_delta(d: PeriodDelta, prev: u64) -> str {
+    match d.kind {
+        .None => ""
+        .New => "new"
+        .Value => {
+            if prev >= 5u64 && d.pct_i32 >= -300i32 && d.pct_i32 <= 300i32 {
+                if d.pct_i32 > 0i32 { "+${d.pct_i32}%" } else { "${d.pct_i32}%" }
+            } else if d.diff_i64 > 0i64 {
+                "+${d.diff_i64}"
+            } else {
+                "${d.diff_i64}"
+            }
+        }
+    }
+}
+
+priv fn ymd_in_list(list: Vec<u32>, ymd: u32) -> bool {
+    for d in list {
+        if d == ymd { return true }
+    }
+    false
+}
+
+priv fn add_app_agg(mut apps: Vec<AppAnalyticsRow>, app: str, focus_ms: u64, summoned_focus_ms: u64, summons: u64, is_cur: bool, is_live: bool, path_lookup: Vec<Candidate>) {
+    let al = to_lower_ascii(app)
+    let found = for i in 0u64..apps.len() {
+        if to_lower_ascii(apps[i].app) == al {
+            if is_cur {
+                apps[i].focus_ms += focus_ms
+                apps[i].summoned_focus_ms += summoned_focus_ms
+                apps[i].summons += summons
+                if is_live { apps[i].is_live = true }
+            } else {
+                apps[i].delta_ms_i64 -= focus_ms.to_i64()
+            }
+            break true
+        }
+    } else {
+        false
+    }
+    if !found && is_cur {
+        let bpath = for c in path_lookup {
+            if to_lower_ascii(c.app_name) == al && !c.path.is_empty() { break c.path.clone() }
+        } else {
+            ""
+        }
+        apps.push(AppAnalyticsRow {
+            app: app.clone()
+            bundle_path: bpath
+            focus_ms
+            summoned_focus_ms
+            summons
+            delta_ms_i64: focus_ms.to_i64()
+            is_live
+        })
+    } else if !found && !is_cur {
+        apps.push(AppAnalyticsRow {
+            app: app.clone()
+            delta_ms_i64: -(focus_ms.to_i64())
+        })
+    }
+}
+
+priv fn day_label_from_ymd(ymd: u32) -> str {
+    let m = (ymd / 100u32) % 100u32
+    let d = ymd % 100u32
+    "$m/$d"
+}
+
+pub fn compute_range_analytics(
+    store: DailyStore,
+    sessions: Vec<FocusSession>,
+    active: ActiveFocus,
+    range: TimeRange,
+    today_ymd: u32,
+    cur_ymds: Vec<u32>,
+    prev_ymds: Vec<u32>,
+    today_start_sec: u64,
+    candidates: Vec<Candidate>,
+    sort_by_summons: bool,
+) -> RangeAnalytics {
+    let out = RangeAnalytics {
+        range
+        compare_label: match range {
+            .Today => "vs yesterday"
+            .Days7 => "vs prior 7d"
+            .Days30 => "vs prior 30d"
+            .All => "all recorded days"
+        }
+    }
+
+    let p_focus: u64 = 0u64
+    let p_sessions: u64 = 0u64
+    let p_summons: u64 = 0u64
+    let p_snap_sum: u64 = 0u64
+    let p_snap_cnt: u64 = 0u64
+
+    let c_snap_sum: u64 = 0u64
+    let c_snap_cnt: u64 = 0u64
+    let app_rows: Vec<AppAnalyticsRow> = []
+
+    for b in store.days {
+        let in_cur = (range is .All) || ymd_in_list(cur_ymds, b.ymd)
+        let in_prev = !(range is .All) && ymd_in_list(prev_ymds, b.ymd)
+        if in_cur {
+            out.total_focus_ms += b.total_focus_ms
+            out.total_sessions += b.total_sessions
+            out.total_summons += b.total_summons
+            out.total_midword += b.total_midword
+            c_snap_sum += b.snap_ms_sum
+            c_snap_cnt += b.snap_ms_count
+            if b.fastest_snap_ms > 0u64 && (out.fastest_snap_ms == 0u64 || b.fastest_snap_ms < out.fastest_snap_ms) {
+                out.fastest_snap_ms = b.fastest_snap_ms
+            }
+            for a in b.apps {
+                add_app_agg(mut app_rows, a.app, a.focus_ms, a.summoned_focus_ms, a.summons, true, false, candidates)
+            }
+        } else if in_prev {
+            p_focus += b.total_focus_ms
+            p_sessions += b.total_sessions
+            p_summons += b.total_summons
+            p_snap_sum += b.snap_ms_sum
+            p_snap_cnt += b.snap_ms_count
+            for a in b.apps {
+                add_app_agg(mut app_rows, a.app, a.focus_ms, a.summoned_focus_ms, a.summons, false, false, candidates)
+            }
+        }
+    }
+
+    // Fold live open session into today's view without mutating disk
+    let includes_today = (range is .All) || ymd_in_list(cur_ymds, today_ymd)
+    if includes_today && active.state == .Tracking && !active.app.is_empty() && active.active_ms > 0u64 {
+        out.total_focus_ms += active.active_ms
+        let live_sum_ms = if active.via_summon { active.active_ms } else { 0u64 }
+        add_app_agg(mut app_rows, active.app, active.active_ms, live_sum_ms, 0u64, true, true, candidates)
+    }
+
+    // Filter out prior-only apps with zero current activity, compute shares & new flags
+    let final_apps: Vec<AppAnalyticsRow> = []
+    for r in app_rows {
+        if r.focus_ms == 0u64 && r.summons == 0u64 { continue }
+        let prev_f = (r.focus_ms.to_i64() - r.delta_ms_i64)
+        let is_new = !(range is .All) && prev_f <= 0i64 && r.focus_ms > 0u64
+        let share = if out.total_focus_ms > 0u64 { (r.focus_ms * 100u64) / out.total_focus_ms } else { 0u64 }
+        final_apps.push(AppAnalyticsRow {
+            app: r.app.clone()
+            bundle_path: r.bundle_path.clone()
+            focus_ms: r.focus_ms
+            summoned_focus_ms: r.summoned_focus_ms
+            summons: r.summons
+            share_pct: share
+            delta_ms_i64: if range is .All { 0i64 } else { r.delta_ms_i64 }
+            delta_is_new: is_new
+            is_live: r.is_live
+        })
+    }
+
+    // Sort descending by focus or summons
+    let n = final_apps.len()
+    for i in 0u64..n {
+        let best = i
+        for j in (i + 1u64)..n {
+            let better = if sort_by_summons {
+                final_apps[j].summons > final_apps[best].summons
+                    || (final_apps[j].summons == final_apps[best].summons && final_apps[j].focus_ms > final_apps[best].focus_ms)
+            } else {
+                final_apps[j].focus_ms > final_apps[best].focus_ms
+                    || (final_apps[j].focus_ms == final_apps[best].focus_ms && final_apps[j].summons > final_apps[best].summons)
+            }
+            if better { best = j }
+        }
+        if best != i {
+            let tmp = final_apps[i].clone()
+            final_apps[i] = final_apps[best].clone()
+            final_apps[best] = move tmp
+        }
+    }
+
+    out.unique_apps = final_apps.len()
+    out.apps = move final_apps
+    out.avg_session_ms = if out.total_sessions > 0u64 { out.total_focus_ms / out.total_sessions } else { 0u64 }
+    out.avg_snap_ms = if c_snap_cnt > 0u64 { c_snap_sum / c_snap_cnt } else { 0u64 }
+
+    let p_avg_sess = if p_sessions > 0u64 { p_focus / p_sessions } else { 0u64 }
+    let p_avg_snap = if p_snap_cnt > 0u64 { p_snap_sum / p_snap_cnt } else { 0u64 }
+
+    if !(range is .All) {
+        out.focus_delta = compute_pct_delta(out.total_focus_ms, p_focus, 900_000u64)
+        out.summon_delta = compute_pct_delta(out.total_summons, p_summons, 5u64)
+        if out.avg_session_ms > 0u64 && p_avg_sess > 0u64 {
+            out.session_delta = PeriodDelta { kind: .Value, diff_i64: out.avg_session_ms.to_i64() - p_avg_sess.to_i64() }
+        }
+        if out.avg_snap_ms > 0u64 && p_avg_snap > 0u64 {
+            out.snap_delta = PeriodDelta { kind: .Value, diff_i64: out.avg_snap_ms.to_i64() - p_avg_snap.to_i64() }
+        }
+    }
+
+    // Build activity bars
+    let bar_sum: u64 = 0u64
+    let bar_max: u64 = 0u64
+    match range {
+        .Today => {
+            let hr_ms = Vec.filled<u64>(24u64, 0u64)
+            for s in sessions {
+                if s.ymd != today_ymd || s.duration_ms == 0u64 { continue }
+                if s.start_ts_sec >= today_start_sec {
+                    let h = ((s.start_ts_sec - today_start_sec) / 3600u64) % 24u64
+                    hr_ms[h] += s.duration_ms
+                }
+            }
+            if active.state == .Tracking && active.active_ms > 0u64 && active.start_ts_sec >= today_start_sec {
+                let h = ((active.start_ts_sec - today_start_sec) / 3600u64) % 24u64
+                hr_ms[h] += active.active_ms
+            }
+            for h in 0u64..24u64 {
+                let v = hr_ms[h]
+                if v > bar_max { bar_max = v }
+                bar_sum += v
+                let lbl = if h == 0u64 { "12a" } else if h == 6u64 { "6a" } else if h == 12u64 { "12p" } else if h == 18u64 { "6p" } else { "" }
+                out.bars.push(RangeBar { label: lbl, focus_ms: v })
+            }
+        }
+        .Days7 => {
+            for d_ymd in cur_ymds {
+                let fms: u64 = 0u64
+                let sums: u64 = 0u64
+                for b in store.days {
+                    if b.ymd == d_ymd { fms = b.total_focus_ms; sums = b.total_summons; break }
+                }
+                if d_ymd == today_ymd && active.state == .Tracking { fms += active.active_ms }
+                if fms > bar_max { bar_max = fms }
+                bar_sum += fms
+                out.bars.push(RangeBar { label: day_label_from_ymd(d_ymd), focus_ms: fms, summons: sums, is_current: d_ymd == today_ymd })
+            }
+        }
+        .Days30 => {
+            let cnt = cur_ymds.len()
+            for idx in 0u64..cnt {
+                let d_ymd = cur_ymds[idx]
+                let fms: u64 = 0u64
+                let sums: u64 = 0u64
+                for b in store.days {
+                    if b.ymd == d_ymd { fms = b.total_focus_ms; sums = b.total_summons; break }
+                }
+                if d_ymd == today_ymd && active.state == .Tracking { fms += active.active_ms }
+                if fms > bar_max { bar_max = fms }
+                bar_sum += fms
+                let lbl = if idx == 0u64 || idx == cnt / 2u64 { day_label_from_ymd(d_ymd) } else if idx + 1u64 == cnt { "Today" } else { "" }
+                out.bars.push(RangeBar { label: lbl, focus_ms: fms, summons: sums, is_current: d_ymd == today_ymd })
+            }
+        }
+        .All => {
+            let total_d = store.days.len()
+            let start_i: u64 = if total_d > 14u64 { total_d - 14u64 } else { 0u64 }
+            for i in start_i..total_d {
+                let b = store.days[i]
+                let fms = b.total_focus_ms + (if b.ymd == today_ymd && active.state == .Tracking { active.active_ms } else { 0u64 })
+                if fms > bar_max { bar_max = fms }
+                bar_sum += fms
+                let lbl = if i == start_i || i + 1u64 == total_d { day_label_from_ymd(b.ymd) } else { "" }
+                out.bars.push(RangeBar { label: lbl, focus_ms: fms, summons: b.total_summons, is_current: b.ymd == today_ymd })
+            }
+        }
+    }
+    out.bar_max_ms = if bar_max > 0u64 { bar_max } else { 1u64 }
+    out.bar_avg_ms = if !out.bars.is_empty() { bar_sum / out.bars.len() } else { 0u64 }
+    out
+}
+
+// -----------------------------------------------------------------------------
+// Unit tests
+// -----------------------------------------------------------------------------
+test "summoned-only default starts on summon and stops on manual switch" {
+    let f = ActiveFocus {}
+    let ig: Vec<str> = []
+    // Manual switch without summon -> stays Idle
+    let r0 = focus_on_changed(mut f, "Safari", "com.apple.Safari", "", 10i32, 100u64, 1000u64, 1000u64, 20261230u32, 200u64, FOCUS_SCOPE_SUMMONED, ig)
+    assert r0.is_none()
+    assert f.state == .Idle
+
+    // Summon Obsidian -> focus changes within 1500ms -> starts Tracking
+    focus_on_summon(mut f, 105u64, 5000u64, 5000u64, "Obsidian", "", KIND_RUNNING_APP, true, 20261230u32, 200u64, FOCUS_SCOPE_SUMMONED)
+    let _ = focus_on_changed(mut f, "Obsidian", "md.obsidian", "", 20i32, 105u64, 5200u64, 5200u64, 20261230u32, 200u64, FOCUS_SCOPE_SUMMONED, ig)
+    assert f.state == .Tracking
+    assert f.via_summon
+
+    // Advance 10s
+    let _ = focus_on_tick(mut f, 115u64, 15200u64, 15200u64, 20261231u32, 300u64)
+    assert f.active_ms == 10000u64
+
+    // Manual switch to Mail -> commits 12s Obsidian session and stops timer (Idle)
+    let closed = focus_on_changed(mut f, "Mail", "com.apple.mail", "", 30i32, 117u64, 17200u64, 17200u64, 20261230u32, 200u64, FOCUS_SCOPE_SUMMONED, ig)
+    match closed {
+        .Some(s) => {
+            assert s.app == "Obsidian"
+            assert s.duration_ms == 12000u64
+            assert s.via_summon
+        }
+        .None => assert false
+    }
+    assert f.state == .Idle
+}
+
+test "all-apps mode filters <2s flutter and detects sleep gap" {
+    let f = ActiveFocus {}
+    let ig: Vec<str> = []
+    let _ = focus_on_changed(mut f, "Safari", "", "", 1i32, 100u64, 1000u64, 1000u64, 20261230u32, 500u64, FOCUS_SCOPE_ALL, ig)
+    assert f.state == .Pending
+    // Switch away after only 1.2s -> discarded
+    let c1 = focus_on_changed(mut f, "Notes", "", "", 2i32, 101u64, 2200u64, 2200u64, 20261230u32, 500u64, FOCUS_SCOPE_ALL, ig)
+    assert c1.is_none()
+
+    // Tick 5s -> promoted to Tracking
+    let _ = focus_on_tick(mut f, 106u64, 7200u64, 7200u64, 20261231u32, 900u64)
+    assert f.state == .Tracking
+    assert f.active_ms == 5000u64
+
+    // Simulate unnotified sleep: continuous clock jumps +60s while uptime advances only 1s
+    let c2 = focus_on_tick(mut f, 167u64, 8200u64, 68200u64, 20261231u32, 900u64)
+    match c2 {
+        .Some(s) => {
+            assert s.app == "Notes"
+            assert s.duration_ms == 5000u64
+            assert s.end_reason == END_SLEEP
+        }
+        .None => assert false
+    }
+    assert f.state == .Idle
+}
+
+test "idle backdating and midnight rollover split cleanly" {
+    let f = ActiveFocus {}
+    let ig: Vec<str> = []
+    focus_on_summon(mut f, 100u64, 1000u64, 1000u64, "Xcode", "", KIND_RUNNING_APP, true, 20261230u32, 120u64, FOCUS_SCOPE_SUMMONED)
+    let _ = focus_on_changed(mut f, "Xcode", "", "", 5i32, 100u64, 1000u64, 1000u64, 20261230u32, 120u64, FOCUS_SCOPE_SUMMONED, ig)
+    let _ = focus_on_tick(mut f, 110u64, 11000u64, 11000u64, 20261231u32, 240u64)
+    let split = focus_on_tick(mut f, 122u64, 23000u64, 23000u64, 20261231u32, 240u64)
+    match split {
+        .Some(s) => {
+            assert s.ymd == 20261230u32
+            assert s.end_reason == END_MIDNIGHT
+            assert s.duration_ms == 22000u64
+        }
+        .None => assert false
+    }
+    assert f.day_ymd == 20261231u32
+    assert f.continued
+
+    // Now test idle backdating clamping
+    let f2 = ActiveFocus {}
+    focus_on_summon(mut f2, 200u64, 10000u64, 10000u64, "Ghostty", "", KIND_RUNNING_APP, true, 20261230u32, 999u64, FOCUS_SCOPE_SUMMONED)
+    let _ = focus_on_changed(mut f2, "Ghostty", "", "", 7i32, 200u64, 10000u64, 10000u64, 20261230u32, 999u64, FOCUS_SCOPE_SUMMONED, ig)
+    let _ = focus_on_tick(mut f2, 210u64, 20000u64, 20000u64, 20261231u32, 1500u64)
+    let p = focus_on_pause(mut f2, PAUSE_IDLE, 15000u64, 205u64)
+    match p {
+        .Some(s) => assert s.duration_ms == 5000u64
+        .None => assert false
+    }
+}
+
+test "period delta math formats cleanly" {
+    let d1 = compute_pct_delta(1200_000u64, 1000_000u64, 900_000u64)
+    assert fmt_focus_delta(d1, 1000_000u64) == "+20%"
+    let d2 = compute_pct_delta(600_000u64, 180_000u64, 900_000u64)
+    assert fmt_focus_delta(d2, 180_000u64) == "+7m"
+    let d3 = compute_pct_delta(10u64, 0u64, 5u64)
+    assert fmt_count_delta(d3, 0u64) == "new"
+    assert fmt_duration_ms(4980_000u64) == "1h 23m"
+}

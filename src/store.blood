@@ -1,23 +1,56 @@
 namespace summon
 
 @derive(std.Json)
+pub struct KeybindSpec {
+    pub key: str = "Alt"
+    pub side: str = "left" // "either" | "left" | "right"
+    pub mods: Vec<str> = []
+    pub platform: str = ""
+    pub platform_code: i32 = -1i32
+}
+
+@derive(std.Json)
 pub struct Config {
+    pub config_version: i32 = 2i32
+
+    // Unified v2 keybinds
+    pub hotkey: KeybindSpec = KeybindSpec { key: "Alt", side: "left" }
+    pub cancel_key: KeybindSpec = KeybindSpec { key: "Escape", side: "either" }
+    pub hotkey_mode: i32 = MODE_HOLD_OR_2X
+    pub double_tap_ms: u32 = 300u32
+
+    // Smart audio routing (AirPods-safe)
+    pub audio_input_mode: i32 = AUDIO_INPUT_AUTO
+    pub audio_device_uid: str = ""
+    pub audio_warm_policy: i32 = WARM_SMART
+
+    // HUD appearance
+    pub rim_mat: i32 = RIM_SANGUINE
+    pub custom_r: f32 = 0.94
+    pub custom_g: f32 = 0.20
+    pub custom_b: f32 = 0.30
+    pub glow_gain: f32 = 1.0
+    pub hud_pos: i32 = HUD_POS_TOP
+
+    // Focus timer & menu bar icon prefs
+    pub focus_scope: i32 = FOCUS_SCOPE_SUMMONED // Default: Summoned Only
+    pub idle_timeout_sec: i32 = 300i32
+    pub menu_show_ring: bool = true
+    pub menu_ring_style: i32 = 0i32 // 0=Emerald, 1=Rim Accent, 2=Monochrome
+    pub menu_show_timer: bool = false
+
+    // System & matcher prefs
+    pub launch_at_login: bool = false
+    pub did_complete_setup: bool = false
+    pub ignored_apps: Vec<str> = []
+    pub custom_aliases: Vec<str> = []
+
+    // Legacy v1 fields (kept for seamless v0.3 -> v0.4 JSON migration)
     pub hotkey_kind: i32 = KEY_LEFT_OPT
     pub hotkey_keycode: i32 = -1i32
     pub hotkey_mods: u32 = 0u32
     pub hotkey_label: str = ""
-    pub hotkey_mode: i32 = MODE_HOLD
-    pub rim_mat: i32 = RIM_SANGUINE
-    pub custom_r: f32 = 0.16
-    pub custom_g: f32 = 0.86
-    pub custom_b: f32 = 0.62
-    pub glow_gain: f32 = 1.0
-    pub hud_pos: i32 = HUD_POS_TOP
-    pub launch_at_login: bool = false
-    pub did_complete_setup: bool = false
     pub warm_mic: bool = true
-    pub ignored_apps: Vec<str> = []
-    pub custom_aliases: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -30,34 +63,50 @@ pub struct HistoryEntry {
     pub elapsed_ms: u64 = 0u64
 }
 
-pub struct AppStat {
-    pub app: str = ""
-    pub count: u64 = 0u64
-    pub midword_count: u64 = 0u64
-}
-
-pub struct HistorySummary {
-    pub total: u64 = 0u64
-    pub midword_total: u64 = 0u64
-    pub avg_ms: u64 = 0u64
-    pub fastest_ms: u64 = 0u64
-    pub unique_apps: u64 = 0u64
-    pub top_apps: Vec<AppStat> = []
-}
-
-pub fn default_config() -> Config {
-    Config {}
-}
-
-pub fn config_path(data_dir: str) -> str {
-    "$data_dir/config.json"
-}
-
-pub fn history_path(data_dir: str) -> str {
-    "$data_dir/history.jsonl"
-}
-
 pub const MAX_HISTORY_ENTRIES: u64 = 1000u64
+
+pub fn default_config() -> Config { Config {} }
+pub fn config_path(data_dir: str) -> str { "$data_dir/config.json" }
+pub fn history_path(data_dir: str) -> str { "$data_dir/history.jsonl" }
+pub fn focus_path(data_dir: str) -> str { "$data_dir/focus.jsonl" }
+pub fn daily_path(data_dir: str) -> str { "$data_dir/daily_stats.json" }
+pub fn live_checkpoint_path(data_dir: str) -> str { "$data_dir/focus_live.json" }
+
+pub fn migrate_config(mut cfg: Config) {
+    if cfg.config_version >= 2i32 { return }
+    // Migrate v1 hotkey fields into unified KeybindSpec
+    if cfg.hotkey_kind == KEY_RIGHT_OPT {
+        cfg.hotkey = KeybindSpec { key: "Alt", side: "right" }
+    } else if cfg.hotkey_kind == KEY_LEFT_CMD {
+        cfg.hotkey = KeybindSpec { key: "Meta", side: "left" }
+    } else if cfg.hotkey_kind == KEY_RIGHT_CMD {
+        cfg.hotkey = KeybindSpec { key: "Meta", side: "right" }
+    } else if cfg.hotkey_kind == KEY_LEFT_CTRL {
+        cfg.hotkey = KeybindSpec { key: "Control", side: "left" }
+    } else if cfg.hotkey_kind == KEY_RIGHT_CTRL {
+        cfg.hotkey = KeybindSpec { key: "Control", side: "right" }
+    } else if cfg.hotkey_kind == KEY_FN {
+        cfg.hotkey = KeybindSpec { key: "Fn", side: "either" }
+    } else if cfg.hotkey_kind == KEY_CUSTOM && cfg.hotkey_keycode >= 0i32 {
+        let ms: Vec<str> = []
+        if (cfg.hotkey_mods & 4u32) != 0u32 { ms.push("Ctrl") }
+        if (cfg.hotkey_mods & 2u32) != 0u32 { ms.push("Alt") }
+        if (cfg.hotkey_mods & 8u32) != 0u32 { ms.push("Shift") }
+        if (cfg.hotkey_mods & 1u32) != 0u32 { ms.push("Meta") }
+        let kname = if !cfg.hotkey_label.is_empty() { cfg.hotkey_label.clone() } else { "Space" }
+        cfg.hotkey = KeybindSpec { key: kname, side: "either", mods: ms, platform: "macos", platform_code: cfg.hotkey_keycode }
+    } else {
+        cfg.hotkey = KeybindSpec { key: "Alt", side: "left" }
+    }
+    if cfg.hotkey_mode == 1i32 {
+        // v1 mode=1 was DOUBLE_TAP; v2 mode=1 is TAP, mode=3 is DOUBLE_TAP
+        cfg.hotkey_mode = MODE_DOUBLE_TAP
+    }
+    if !cfg.warm_mic {
+        cfg.audio_warm_policy = WARM_ON_DEMAND
+    }
+    cfg.config_version = 2i32
+}
 
 pub fn append_history_capped(mut entries: Vec<HistoryEntry>, move entry: HistoryEntry) {
     entries.push(move entry)
@@ -91,7 +140,9 @@ pub fn load_config(data_dir: str) -> Config needs { std.sys.Fs } {
     try {
         if !std.sys.Fs.exists(p)? { return default_config() }
         let text = std.sys.Fs.read_text(p)?
-        return std.json.decode<Config>(text)?
+        let cfg = std.json.decode<Config>(text)?
+        migrate_config(mut cfg)
+        return cfg
     } catch {
         std.sys.IoError { .. } => default_config()
         Malformed { .. } => default_config()
@@ -106,8 +157,7 @@ pub fn save_config(data_dir: str, cfg: Config) -> str needs { std.sys.Fs } {
     } catch {
         std.sys.IoError { .. } => { return "could not create data dir" }
     }
-    let text = std.json.encode<Config>(cfg)
-    write_text_atomic(config_path(data_dir), text)
+    write_text_atomic(config_path(data_dir), std.json.encode<Config>(cfg))
 }
 
 pub fn load_history(data_dir: str) -> Vec<HistoryEntry> needs { std.sys.Fs } {
@@ -160,91 +210,308 @@ pub fn clear_history_file(data_dir: str) -> str needs { std.sys.Fs } {
     write_text_atomic(history_path(data_dir), "")
 }
 
-pub fn compute_stats(entries: Vec<HistoryEntry>) -> HistorySummary {
-    let total = entries.len()
-    let midword_total: u64 = 0u64
-    let sum_ms: u64 = 0u64
-    let timed_count: u64 = 0u64
-    let fastest_ms: u64 = 0u64
-    let apps: Vec<AppStat> = []
-
-    for e in entries {
-        if e.midword { midword_total += 1u64 }
-        if e.elapsed_ms > 0u64 {
-            sum_ms += e.elapsed_ms
-            timed_count += 1u64
-            if fastest_ms == 0u64 || e.elapsed_ms < fastest_ms {
-                fastest_ms = e.elapsed_ms
-            }
-        }
-        let found = for i in 0u64..apps.len() {
-            if apps[i].app == e.app {
-                apps[i].count += 1u64
-                if e.midword { apps[i].midword_count += 1u64 }
-                break true
-            }
-        } else {
-            false
-        }
-        if !found && !e.app.is_empty() {
-            apps.push(AppStat {
-                app: e.app.clone()
-                count: 1u64
-                midword_count: if e.midword { 1u64 } else { 0u64 }
-            })
-        }
-    }
-
-    let unique_apps = apps.len()
-
-    // Simple selection sort descending by count (top 6 used by UI)
-    let n = apps.len()
-    for i in 0u64..n {
-        let best = i
-        for j in (i + 1u64)..n {
-            if apps[j].count > apps[best].count {
-                best = j
-            }
-        }
-        if best != i {
-            let tmp = apps[i].clone()
-            apps[i] = apps[best].clone()
-            apps[best] = move tmp
-        }
-    }
-
-    let avg_ms: u64 = if timed_count > 0u64 { sum_ms / timed_count } else { 0u64 }
-    let top_n: u64 = if apps.len() > 6u64 { 6u64 } else { apps.len() }
-    let top_apps: Vec<AppStat> = []
-    for k in 0u64..top_n {
-        top_apps.push(apps[k].clone())
-    }
-
-    HistorySummary {
-        total
-        midword_total
-        avg_ms
-        fastest_ms
-        unique_apps
-        top_apps
+pub fn load_daily_store(data_dir: str) -> DailyStore needs { std.sys.Fs } {
+    if data_dir.is_empty() { return DailyStore {} }
+    let p = daily_path(data_dir)
+    try {
+        if !std.sys.Fs.exists(p)? { return DailyStore {} }
+        let text = std.sys.Fs.read_text(p)?
+        return std.json.decode<DailyStore>(text)?
+    } catch {
+        std.sys.IoError { .. } => DailyStore {}
+        Malformed { .. } => DailyStore {}
+        std.json.Bad { .. } => DailyStore {}
     }
 }
 
-pub fn format_hotkey_key(cfg: Config) -> str {
-    if cfg.hotkey_kind == KEY_LEFT_OPT { return "Left ⌥" }
-    if cfg.hotkey_kind == KEY_RIGHT_OPT { return "Right ⌥" }
-    if cfg.hotkey_kind == KEY_LEFT_CMD { return "Left ⌘" }
-    if cfg.hotkey_kind == KEY_RIGHT_CMD { return "Right ⌘" }
-    if cfg.hotkey_kind == KEY_LEFT_CTRL { return "Left ⌃" }
-    if cfg.hotkey_kind == KEY_RIGHT_CTRL { return "Right ⌃" }
-    if cfg.hotkey_kind == KEY_FN { return "Fn" }
-    if !cfg.hotkey_label.is_empty() { return cfg.hotkey_label.clone() }
-    "Custom"
+pub fn save_daily_store(data_dir: str, store: DailyStore) -> str needs { std.sys.Fs } {
+    if data_dir.is_empty() { return "" }
+    try {
+        std.sys.Fs.make_dir_all(data_dir)?
+    } catch {
+        std.sys.IoError { .. } => { return "could not create data dir" }
+    }
+    write_text_atomic(daily_path(data_dir), std.json.encode<DailyStore>(store))
+}
+
+pub fn load_focus_sessions(data_dir: str, min_ymd: u32) -> Vec<FocusSession> needs { std.sys.Fs } {
+    let out: Vec<FocusSession> = []
+    if data_dir.is_empty() { return out }
+    let p = focus_path(data_dir)
+    try {
+        if !std.sys.Fs.exists(p)? { return out }
+        let text = std.sys.Fs.read_text(p)?
+        for ln in text.lines() {
+            let clean = ln.trim()
+            if clean.is_empty() { continue }
+            try {
+                let sess = std.json.decode<FocusSession>(clean)?
+                if min_ymd == 0u32 || sess.ymd >= min_ymd {
+                    out.push(sess)
+                }
+            } catch {
+                std.json.Bad { .. } => { continue }
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => { return out }
+        Malformed { .. } => { return out }
+    }
+    out
+}
+
+pub fn clear_focus_file(data_dir: str) -> str needs { std.sys.Fs } {
+    if data_dir.is_empty() { return "" }
+    try {
+        std.sys.Fs.make_dir_all(data_dir)?
+    } catch {
+        std.sys.IoError { .. } => { return "could not create data dir" }
+    }
+    write_text_atomic(focus_path(data_dir), "")
+}
+
+pub fn load_live_checkpoint(data_dir: str) -> Option<LiveCheckpoint> needs { std.sys.Fs } {
+    if data_dir.is_empty() { return .None }
+    let p = live_checkpoint_path(data_dir)
+    try {
+        if !std.sys.Fs.exists(p)? { return .None }
+        let text = std.sys.Fs.read_text(p)?
+        let cp = std.json.decode<LiveCheckpoint>(text)?
+        if cp.app.is_empty() || cp.active_ms < MIN_SESSION_MS { return .None }
+        return .Some(cp)
+    } catch {
+        std.sys.IoError { .. } => .None
+        Malformed { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn save_live_checkpoint(data_dir: str, cp: LiveCheckpoint) -> str needs { std.sys.Fs } {
+    if data_dir.is_empty() { return "" }
+    write_text_atomic(live_checkpoint_path(data_dir), std.json.encode<LiveCheckpoint>(cp))
+}
+
+pub fn clear_live_checkpoint(data_dir: str) needs { std.sys.Fs } {
+    if data_dir.is_empty() { return }
+    let p = live_checkpoint_path(data_dir)
+    try {
+        if std.sys.Fs.exists(p)? {
+            std.sys.Fs.remove(p)?
+        }
+    } catch {
+        std.sys.IoError { .. } => { return }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Portable Keybind Conversion & OS-Aware Formatting
+// -----------------------------------------------------------------------------
+pub fn keybind_is_single_mod(spec: KeybindSpec) -> bool {
+    spec.mods.is_empty() && (spec.key == "Alt" || spec.key == "Meta" || spec.key == "Control" || spec.key == "Shift")
+}
+
+pub fn keybind_is_modifier(spec: KeybindSpec) -> bool {
+    spec.key == "Alt" || spec.key == "Meta" || spec.key == "Control" || spec.key == "Shift" || spec.key == "Fn"
+}
+
+pub fn keybind_mod_mask(spec: KeybindSpec) -> u32 {
+    let m: u32 = 0u32
+    if keybind_is_modifier(spec) {
+        if spec.key == "Meta" { m |= MOD_META }
+        else if spec.key == "Alt" { m |= MOD_ALT }
+        else if spec.key == "Control" { m |= MOD_CTRL }
+        else if spec.key == "Shift" { m |= MOD_SHIFT }
+        else if spec.key == "Fn" { m |= MOD_FN }
+    }
+    for s in spec.mods {
+        if s == "Meta" { m |= MOD_META }
+        else if s == "Alt" { m |= MOD_ALT }
+        else if s == "Ctrl" || s == "Control" { m |= MOD_CTRL }
+        else if s == "Shift" { m |= MOD_SHIFT }
+        else if s == "Fn" { m |= MOD_FN }
+    }
+    m
+}
+
+pub fn keybind_side_code(spec: KeybindSpec) -> i32 {
+    if spec.side == "left" { return SIDE_LEFT }
+    if spec.side == "right" { return SIDE_RIGHT }
+    SIDE_EITHER
+}
+
+pub fn keybind_kind_code(spec: KeybindSpec) -> i32 {
+    if spec.key.is_empty() { return BIND_NONE }
+    if keybind_is_modifier(spec) { return BIND_MODIFIER }
+    BIND_KEY
+}
+
+pub fn mac_keycode_for_name(name: str) -> i32 {
+    if name == "Alt" { return 58i32 }
+    if name == "Meta" { return 55i32 }
+    if name == "Control" { return 59i32 }
+    if name == "Shift" { return 56i32 }
+    if name == "Fn" { return 63i32 }
+    if name == "Space" { return 49i32 }
+    if name == "Enter" { return 36i32 }
+    if name == "Tab" { return 48i32 }
+    if name == "Escape" { return 53i32 }
+    if name == "Backspace" { return 51i32 }
+    if name == "Delete" { return 117i32 }
+    if name == "Home" { return 115i32 }
+    if name == "End" { return 119i32 }
+    if name == "PageUp" { return 116i32 }
+    if name == "PageDown" { return 121i32 }
+    if name == "ArrowLeft" { return 123i32 }
+    if name == "ArrowRight" { return 124i32 }
+    if name == "ArrowDown" { return 125i32 }
+    if name == "ArrowUp" { return 126i32 }
+    if name == "F1" { return 122i32 }
+    if name == "F2" { return 120i32 }
+    if name == "F3" { return 99i32 }
+    if name == "F4" { return 118i32 }
+    if name == "F5" { return 96i32 }
+    if name == "F6" { return 97i32 }
+    if name == "F7" { return 98i32 }
+    if name == "F8" { return 100i32 }
+    if name == "F9" { return 101i32 }
+    if name == "F10" { return 109i32 }
+    if name == "F11" { return 103i32 }
+    if name == "F12" { return 111i32 }
+    if name == "F13" { return 105i32 }
+    if name == "F14" { return 107i32 }
+    if name == "F15" { return 113i32 }
+    if name == "F16" { return 106i32 }
+    if name == "F17" { return 64i32 }
+    if name == "F18" { return 79i32 }
+    if name == "F19" { return 80i32 }
+    if name == "F20" { return 90i32 }
+    if name == "Backquote" { return 50i32 }
+    if name == "Minus" { return 27i32 }
+    if name == "Equal" { return 24i32 }
+    if name == "BracketLeft" { return 33i32 }
+    if name == "BracketRight" { return 30i32 }
+    if name == "Backslash" { return 42i32 }
+    if name == "Semicolon" { return 41i32 }
+    if name == "Quote" { return 39i32 }
+    if name == "Comma" { return 43i32 }
+    if name == "Period" { return 47i32 }
+    if name == "Slash" { return 44i32 }
+    if name == "KeyA" { return 0i32 }
+    if name == "KeyB" { return 11i32 }
+    if name == "KeyC" { return 8i32 }
+    if name == "KeyD" { return 2i32 }
+    if name == "KeyE" { return 14i32 }
+    if name == "KeyF" { return 3i32 }
+    if name == "KeyG" { return 5i32 }
+    if name == "KeyH" { return 4i32 }
+    if name == "KeyI" { return 34i32 }
+    if name == "KeyJ" { return 38i32 }
+    if name == "KeyK" { return 40i32 }
+    if name == "KeyL" { return 37i32 }
+    if name == "KeyM" { return 46i32 }
+    if name == "KeyN" { return 45i32 }
+    if name == "KeyO" { return 31i32 }
+    if name == "KeyP" { return 35i32 }
+    if name == "KeyQ" { return 12i32 }
+    if name == "KeyR" { return 15i32 }
+    if name == "KeyS" { return 1i32 }
+    if name == "KeyT" { return 17i32 }
+    if name == "KeyU" { return 32i32 }
+    if name == "KeyV" { return 9i32 }
+    if name == "KeyW" { return 13i32 }
+    if name == "KeyX" { return 7i32 }
+    if name == "KeyY" { return 16i32 }
+    if name == "KeyZ" { return 6i32 }
+    if name == "Digit0" { return 29i32 }
+    if name == "Digit1" { return 18i32 }
+    if name == "Digit2" { return 19i32 }
+    if name == "Digit3" { return 20i32 }
+    if name == "Digit4" { return 21i32 }
+    if name == "Digit5" { return 23i32 }
+    if name == "Digit6" { return 22i32 }
+    if name == "Digit7" { return 26i32 }
+    if name == "Digit8" { return 28i32 }
+    if name == "Digit9" { return 25i32 }
+    -1i32
+}
+
+pub fn format_key_token(key: str, os_id: u8) -> str {
+    let is_mac = os_id == 1u8
+    let is_win = os_id == 2u8
+    if key == "Alt" { return if is_mac { "⌥" } else { "Alt" } }
+    if key == "Meta" { return if is_mac { "⌘" } else if is_win { "Win" } else { "Super" } }
+    if key == "Control" || key == "Ctrl" { return if is_mac { "⌃" } else { "Ctrl" } }
+    if key == "Shift" { return if is_mac { "⇧" } else { "Shift" } }
+    if key == "Fn" { return "Fn" }
+    if key == "Escape" { return "Esc" }
+    if key == "Backquote" { return "`" }
+    if key == "Minus" { return "-" }
+    if key == "Equal" { return "=" }
+    if key == "BracketLeft" { return "[" }
+    if key == "BracketRight" { return "]" }
+    if key == "Backslash" { return "\\" }
+    if key == "Semicolon" { return ";" }
+    if key == "Quote" { return "'" }
+    if key == "Comma" { return "," }
+    if key == "Period" { return "." }
+    if key == "Slash" { return "/" }
+    if key == "ArrowUp" { return "↑" }
+    if key == "ArrowDown" { return "↓" }
+    if key == "ArrowLeft" { return "←" }
+    if key == "ArrowRight" { return "→" }
+    if key.starts_with("Key") && key.len() == 4u64 { return key[3..4].clone() }
+    if key.starts_with("Digit") && key.len() == 6u64 { return key[5..6].clone() }
+    key.clone()
+}
+
+pub fn format_keybind_os(spec: KeybindSpec, os_id: u8) -> str {
+    if spec.key.is_empty() { return "Not set" }
+    if keybind_is_single_mod(spec) {
+        let g = format_key_token(spec.key, os_id)
+        if spec.side == "left" { return "Left $g" }
+        if spec.side == "right" { return "Right $g" }
+        return g
+    }
+    let out = ""
+    let sep = if os_id == 1u8 { "" } else { " + " }
+    for m in spec.mods {
+        if !out.is_empty() { out.push(sep) }
+        out.push(format_key_token(m, os_id))
+    }
+    if !out.is_empty() { out.push(if os_id == 1u8 { " " } else { " + " }) }
+    out.push(format_key_token(spec.key, os_id))
+    out
+}
+
+pub fn format_keybind(spec: KeybindSpec) -> str {
+    format_keybind_os(spec, std.os.target_os())
+}
+
+pub fn format_mode_short(mode: i32) -> str {
+    if mode == MODE_TAP { return "Tap" }
+    if mode == MODE_HOLD_OR_2X { return "Hold / 2x" }
+    if mode == MODE_DOUBLE_TAP { return "2x Tap" }
+    "Hold"
 }
 
 pub fn format_hotkey_full(cfg: Config) -> str {
-    let prefix = if cfg.hotkey_mode == MODE_DOUBLE_TAP { "Double-tap" } else { "Hold" }
-    "$prefix ${format_hotkey_key(cfg)}"
+    "${format_mode_short(cfg.hotkey_mode)} ${format_keybind(cfg.hotkey)}"
+}
+
+pub fn keybind_soft_warning(spec: KeybindSpec, mode: i32) -> str {
+    if spec.key == "Fn" && spec.mods.is_empty() && std.os.target_os() == 1u8 {
+        return "Set Globe key to Do Nothing in System Settings > Keyboard"
+    }
+    if spec.key == "Space" && spec.mods.len() == 1u64 && spec.mods[0] == "Meta" && std.os.target_os() == 1u8 {
+        return "May conflict with Spotlight if enabled"
+    }
+    if spec.key == "Shift" && spec.mods.is_empty() && (mode == MODE_HOLD || mode == MODE_HOLD_OR_2X) {
+        return "May interfere with typing; 2x Tap recommended"
+    }
+    if keybind_is_single_mod(spec) && mode == MODE_TAP {
+        return "Single-tap modifier can trigger accidentally"
+    }
+    ""
 }
 
 pub fn format_age(now_sec: u64, ts_sec: u64) -> str {
@@ -257,66 +524,60 @@ pub fn format_age(now_sec: u64, ts_sec: u64) -> str {
     "${d / 86400u64}d ago"
 }
 
-test "config json round-trip preserves keybind and custom rim" {
-    let c = Config {
-        hotkey_kind: KEY_CUSTOM
-        hotkey_keycode: 49i32
-        hotkey_mods: 2u32
-        hotkey_label: "⌥ Space"
-        hotkey_mode: MODE_DOUBLE_TAP
-        rim_mat: RIM_CUSTOM
-        custom_r: 0.25
-        custom_g: 0.80
-        custom_b: 0.95
-        glow_gain: 1.35
-        hud_pos: HUD_POS_BOTTOM
-        launch_at_login: false
-        did_complete_setup: true
+// -----------------------------------------------------------------------------
+// Unit tests
+// -----------------------------------------------------------------------------
+test "v1 config migrates cleanly to unified v2 keybind" {
+    let v1 = Config {
+        config_version: 1i32
+        hotkey_kind: KEY_RIGHT_OPT
+        hotkey_mode: 1i32 // legacy DOUBLE_TAP
+        warm_mic: false
     }
-    let encoded = std.json.encode<Config>(c)
-    let decoded = std.json.decode<Config>(encoded)?
-    assert decoded.hotkey_kind == KEY_CUSTOM
-    assert decoded.hotkey_keycode == 49i32
-    assert decoded.hotkey_mods == 2u32
-    assert decoded.hotkey_label == "⌥ Space"
-    assert decoded.hotkey_mode == MODE_DOUBLE_TAP
-    assert decoded.rim_mat == RIM_CUSTOM
-    assert decoded.hud_pos == HUD_POS_BOTTOM
-    assert !decoded.launch_at_login
-    assert decoded.did_complete_setup
-    assert format_hotkey_full(decoded) == "Double-tap ⌥ Space"
+    migrate_config(mut v1)
+    assert v1.config_version == 2i32
+    assert v1.hotkey.key == "Alt"
+    assert v1.hotkey.side == "right"
+    assert v1.hotkey_mode == MODE_DOUBLE_TAP
+    assert v1.audio_warm_policy == WARM_ON_DEMAND
+    assert v1.focus_scope == FOCUS_SCOPE_SUMMONED
 }
 
-test "compute_stats ranks top apps and computes midword rate" {
-    let entries: Vec<HistoryEntry> = [
-        HistoryEntry { ts_sec: 100u64, app: "Obsidian", window: "", spoken: "obs", midword: true, elapsed_ms: 400u64 }
-        HistoryEntry { ts_sec: 120u64, app: "Safari", window: "", spoken: "sa", midword: true, elapsed_ms: 600u64 }
-        HistoryEntry { ts_sec: 140u64, app: "Obsidian", window: "Notes", spoken: "ob", midword: true, elapsed_ms: 500u64 }
-        HistoryEntry { ts_sec: 160u64, app: "Terminal", window: "", spoken: "terminal", midword: false, elapsed_ms: 900u64 }
-    ]
-    let st = compute_stats(entries)
-    assert st.total == 4u64
-    assert st.midword_total == 3u64
-    assert st.avg_ms == 600u64
-    assert st.fastest_ms == 400u64
-    assert st.unique_apps == 3u64
-    assert st.top_apps.len() == 3u64
-    assert st.top_apps[0].app == "Obsidian"
-    assert st.top_apps[0].count == 2u64
-    assert format_age(200u64, 140u64) == "1m ago"
-    assert format_age(105u64, 100u64) == "just now"
+test "portable keybind formats per OS" {
+    let k = KeybindSpec { key: "Space", side: "either", mods: ["Alt"] }
+    assert format_keybind_os(k, 1u8) == "⌥ Space"
+    assert format_keybind_os(k, 2u8) == "Alt + Space"
+    assert format_keybind_os(k, 0u8) == "Alt + Space"
+
+    let m = KeybindSpec { key: "Meta", side: "right" }
+    assert format_keybind_os(m, 1u8) == "Right ⌘"
+    assert format_keybind_os(m, 2u8) == "Right Win"
+    assert format_keybind_os(m, 0u8) == "Right Super"
 }
 
-test "compute_stats ignores zero-ms entries in avg_ms" {
-    let entries: Vec<HistoryEntry> = [
-        HistoryEntry { ts_sec: 1u64, app: "Safari", elapsed_ms: 0u64 }
-        HistoryEntry { ts_sec: 2u64, app: "Safari", elapsed_ms: 300u64 }
-        HistoryEntry { ts_sec: 3u64, app: "Notes", elapsed_ms: 500u64 }
-    ]
-    let st = compute_stats(entries)
-    assert st.total == 3u64
-    assert st.avg_ms == 400u64
-    assert st.fastest_ms == 300u64
+test "config and daily store json round-trip" {
+    let c = Config {
+        hotkey: KeybindSpec { key: "F18", side: "either" }
+        hotkey_mode: MODE_HOLD_OR_2X
+        hud_pos: HUD_POS_NONE
+        rim_mat: RIM_AURORA
+        focus_scope: FOCUS_SCOPE_ALL
+        menu_show_timer: true
+    }
+    let decoded = std.json.decode<Config>(std.json.encode<Config>(c))?
+    assert decoded.hotkey.key == "F18"
+    assert decoded.hud_pos == HUD_POS_NONE
+    assert decoded.rim_mat == RIM_AURORA
+    assert decoded.focus_scope == FOCUS_SCOPE_ALL
+    assert decoded.menu_show_timer
+
+    let ds = DailyStore {}
+    daily_record_focus(mut ds, FocusSession { ymd: 20261230u32, app: "Obsidian", duration_ms: 90_000u64, via_summon: true })
+    daily_record_summon(mut ds, 20261230u32, "Obsidian", true, 420u64)
+    let ds2 = std.json.decode<DailyStore>(std.json.encode<DailyStore>(ds))?
+    assert ds2.days.len() == 1u64
+    assert ds2.days[0].total_focus_ms == 90_000u64
+    assert ds2.days[0].total_summons == 1u64
 }
 
 test "append_history_capped keeps most recent 1000 entries" {

@@ -6,9 +6,18 @@ pub enum WinId {
 }
 
 @derive(Copy, Eq)
-pub enum AppTab {
-    History
-    Settings
+pub enum NavTab {
+    Activity
+    Trigger
+    Appearance
+    System
+}
+
+@derive(Copy, Eq)
+pub enum TimelineFilter {
+    All
+    Summons
+    Focus
 }
 
 @derive(Copy, Eq)
@@ -16,8 +25,7 @@ pub enum Msg {
     HostWake
     PermTick
     CloseWindow
-    SwitchHistory
-    SwitchSettings
+    SetTab { pub tab: NavTab }
     OpenSetup
     FinishSetup
     AllowMic
@@ -25,30 +33,70 @@ pub enum Msg {
     RevealApp
     RetryModel
     PreviewHud
-    ClearHistory
-    SetModeHold
-    SetModeDoubleTap
-    SetHotkeyKind { pub kind: i32 }
-    ToggleCapture
+
+    // Activity & Analytics
+    SetRange { pub range: TimeRange }
+    SetAppSort { pub by_summons: bool }
+    SetTimelineFilter { pub filter: TimelineFilter }
+    ToggleShowAllApps
+    ToggleFocusPause
+    ClearActivity
+
+    // Unified Keybinds
+    StartCapture { pub target: i32 }
+    CancelCapture
+    SetKeySide { pub side: i32 }
+    SetHotkeyMode { pub mode: i32 }
+    ResetCancelKey
+
+    // Smart Audio Routing
+    SetAudioMode { pub mode: i32 }
+    SelectAudioDevice { pub ix: i32 }
+    SetWarmPolicy { pub policy: i32 }
+
+    // HUD Appearance
     SetHudPos { pub pos: i32 }
     SetRim { pub mat: i32 }
     SetCustomColor { pub ix: i32 }
     SetGlow { pub ix: i32 }
+
+    // Menu Bar Icon
+    PreviewMenuState { pub state: i32 }
+    ToggleMenuRing
+    SetMenuRingStyle { pub style: i32 }
+    ToggleMenuTimer
+
+    // System
     ToggleLaunchAtLogin
-    ToggleWarmMic
+    SetFocusScope { pub scope: i32 }
+    SetIdleTimeout { pub sec: i32 }
+}
+
+pub struct AudioDevRow {
+    pub uid: str = ""
+    pub name: str = ""
+    pub transport: i32 = TRANSPORT_BUILTIN
+    pub is_default: bool = false
+    pub is_active: bool = false
+    pub is_warm: bool = false
 }
 
 pub struct AppState {
     pub data_dir: str = ""
     pub cfg: Config = Config {}
     pub history: Vec<HistoryEntry> = []
-    pub stats: HistorySummary = HistorySummary {}
+    pub focus_sessions: Vec<FocusSession> = []
+    pub daily: DailyStore = DailyStore {}
+    pub analytics: RangeAnalytics = RangeAnalytics {}
+    pub active_focus: ActiveFocus = ActiveFocus {}
 
     pub mic_auth: bool = false
     pub mic_denied: bool = false
     pub ax_ok: bool = false
     pub listen_ok: bool = false
     pub audio_running: bool = false
+    pub warm_wanted: bool = true
+    pub secure_input: bool = false
     pub tap_running: bool = false
     pub tap_active: bool = false
     pub engine_ready: bool = false
@@ -58,11 +106,27 @@ pub struct AppState {
     pub was_ready: bool = false
     pub did_initial_check: bool = false
     pub dock_synced: bool = false
+    pub glass_applied: bool = false
 
     pub show_window: bool = false
     pub onboarding_mode: bool = false
-    pub active_tab: AppTab = .History
+    pub active_tab: NavTab = .Activity
+    pub active_range: TimeRange = .Today
+    pub sort_by_summons: bool = false
+    pub timeline_filter: TimelineFilter = .All
+    pub show_all_apps: bool = false
+    pub confirm_clear: bool = false
+
     pub capturing_key: bool = false
+    pub capture_target: i32 = CAPTURE_TRIGGER
+    pub capture_preview: str = ""
+    pub capture_error: str = ""
+
+    pub audio_devices: Vec<AudioDevRow> = []
+    pub audio_status: str = "Detecting microphone..."
+
+    pub menu_preview_state: i32 = -1i32 // -1 = live
+
     pub is_listening: bool = false
     pub last_event: str = ""
     pub last_snapped: bool = false
@@ -75,45 +139,43 @@ pub struct AppState {
     pub apps: Vec<Candidate> = []
     pub windows: Vec<Candidate> = []
     pub now_sec: u64 = 0u64
-    pub confirm_clear: bool = false
+    pub today_ymd: u32 = 0u32
+    pub today_start_sec: u64 = 0u64
+    pub today_end_sec: u64 = 0u64
 }
 
+// 10 tuned optical glass jewels for Custom Rim
 pub fn swatch_rgb(ix: i32) -> (f32, f32, f32) {
-    // 0..7 curated swatches, 8..19 12-step hue spectrum
-    if ix == 0i32 { return (0.16, 0.86, 0.62) } // Emerald
-    if ix == 1i32 { return (0.20, 0.56, 1.00) } // Cobalt
-    if ix == 2i32 { return (1.00, 0.64, 0.16) } // Amber
-    if ix == 3i32 { return (0.68, 0.36, 1.00) } // Violet
-    if ix == 4i32 { return (1.00, 0.30, 0.54) } // Rose
-    if ix == 5i32 { return (0.12, 0.86, 0.96) } // Cyan
-    if ix == 6i32 { return (1.00, 0.82, 0.24) } // Gold
-    if ix == 7i32 { return (0.50, 0.96, 0.72) } // Mint
-    // 12-step spectrum (8..19)
-    let h = ix - 8i32
-    if h == 0i32 { return (1.00, 0.20, 0.24) }
-    if h == 1i32 { return (1.00, 0.44, 0.16) }
-    if h == 2i32 { return (1.00, 0.72, 0.14) }
-    if h == 3i32 { return (0.94, 0.92, 0.22) }
-    if h == 4i32 { return (0.56, 0.92, 0.24) }
-    if h == 5i32 { return (0.18, 0.88, 0.44) }
-    if h == 6i32 { return (0.14, 0.86, 0.76) }
-    if h == 7i32 { return (0.16, 0.72, 1.00) }
-    if h == 8i32 { return (0.26, 0.44, 1.00) }
-    if h == 9i32 { return (0.54, 0.28, 1.00) }
-    if h == 10i32 { return (0.86, 0.24, 0.92) }
-    (1.00, 0.24, 0.62)
+    if ix == 0i32 { return (0.94, 0.20, 0.30) } // Crimson
+    if ix == 1i32 { return (1.00, 0.42, 0.26) } // Coral
+    if ix == 2i32 { return (1.00, 0.66, 0.16) } // Amber
+    if ix == 3i32 { return (0.96, 0.84, 0.44) } // Champagne
+    if ix == 4i32 { return (0.16, 0.86, 0.58) } // Emerald
+    if ix == 5i32 { return (0.14, 0.84, 0.96) } // Cyan
+    if ix == 6i32 { return (0.22, 0.56, 1.00) } // Cobalt
+    if ix == 7i32 { return (0.42, 0.38, 1.00) } // Indigo
+    if ix == 8i32 { return (0.70, 0.36, 1.00) } // Violet
+    (1.00, 0.32, 0.60)                          // Rose
 }
 
+// Curated Glow defaults: Whisper, Balanced, Luminous, Radiant
 pub fn glow_value(ix: i32) -> f32 {
-    if ix == 0i32 { return 0.70 }
-    if ix == 2i32 { return 1.35 }
-    if ix == 3i32 { return 1.70 }
+    if ix == 0i32 { return 0.55 }
+    if ix == 2i32 { return 1.30 }
+    if ix == 3i32 { return 1.60 }
     1.00
 }
 
+pub fn glow_index(g: f32) -> i32 {
+    if g < 0.78 { return 0i32 }
+    if g < 1.15 { return 1i32 }
+    if g < 1.45 { return 2i32 }
+    3i32
+}
+
 priv fn u8_of(x: f32) -> u8 {
-    let clamped = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
-    (clamped * 255.0).to_u8()
+    let c = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+    (c * 255.0).to_u8()
 }
 
 priv fn color_eq(r1: f32, g1: f32, b1: f32, r2: f32, g2: f32, b2: f32) -> bool {
@@ -123,17 +185,25 @@ priv fn color_eq(r1: f32, g1: f32, b1: f32, r2: f32, g2: f32, b2: f32) -> bool {
     dr < 0.03 && dg < 0.03 && db < 0.03
 }
 
+pub fn rim_rgb(cfg: Config) -> (f32, f32, f32) {
+    if cfg.rim_mat == RIM_CUSTOM { return (cfg.custom_r, cfg.custom_g, cfg.custom_b) }
+    if cfg.rim_mat == RIM_PEARL { return (0.86, 0.90, 0.96) }
+    if cfg.rim_mat == RIM_PRISM { return (0.48, 0.70, 1.00) }
+    if cfg.rim_mat == RIM_SOLAR { return (0.96, 0.61, 0.16) }
+    if cfg.rim_mat == RIM_AURORA { return (0.16, 0.88, 0.64) }
+    if cfg.rim_mat == RIM_COBALT { return (0.23, 0.55, 1.00) }
+    (0.92, 0.22, 0.29) // Sanguine default
+}
+
+pub fn menu_ring_rgb(cfg: Config) -> (f32, f32, f32) {
+    if cfg.menu_ring_style == 1i32 { return rim_rgb(cfg) }
+    if cfg.menu_ring_style == 2i32 { return (0.94, 0.94, 0.96) }
+    (0.30, 0.92, 0.56) // Emerald
+}
+
 priv fn accent_color(cfg: Config) -> ui.Color {
-    if cfg.rim_mat == RIM_CUSTOM {
-        return ui.Color.srgb(u8_of(cfg.custom_r), u8_of(cfg.custom_g), u8_of(cfg.custom_b), 0.95)
-    }
-    if cfg.rim_mat == RIM_PEARL {
-        return ui.Color.srgb(230u8, 236u8, 245u8, 0.88)
-    }
-    if cfg.rim_mat == RIM_PRISM {
-        return ui.Color.srgb(120u8, 178u8, 255u8, 0.92)
-    }
-    ui.Color.srgb(240u8, 66u8, 78u8, 0.92)
+    let (r, g, b) = rim_rgb(cfg)
+    ui.Color.srgb(u8_of(r), u8_of(g), u8_of(b), 0.95)
 }
 
 priv fn fmt_ms(ms: u64) -> str {
@@ -147,254 +217,358 @@ priv fn fmt_ms(ms: u64) -> str {
     "${ms}ms"
 }
 
-priv fn badge(mut v: ui.View<Msg>, key: str, label: str, st_bg: ui.StyleId, st_txt: ui.StyleId) {
-    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: st_bg }) { mut v =>
-        v.text("${key}_t", label, st_txt)
+priv fn transport_name(t: i32) -> str {
+    if t == TRANSPORT_BUILTIN { return "Built-in" }
+    if t == TRANSPORT_WIRED { return "USB / Wired" }
+    if t == TRANSPORT_BLUETOOTH { return "Bluetooth" }
+    if t == TRANSPORT_CONTINUITY { return "Continuity" }
+    "Virtual"
+}
+
+pub fn live_menu_state(s: AppState) -> i32 {
+    if s.is_listening { return MENU_LISTENING }
+    let ready = s.mic_auth && s.ax_ok && s.tap_running && s.model_status == MODEL_READY
+    if !ready { return MENU_ATTENTION }
+    if s.active_focus.state == .Paused { return MENU_PAUSED }
+    if s.active_focus.state == .Tracking || s.active_focus.state == .Pending { return MENU_TRACKING }
+    MENU_READY
+}
+
+priv fn menu_state_label(st: i32) -> str {
+    if st == MENU_TRACKING { return "Tracking" }
+    if st == MENU_LISTENING { return "Listening" }
+    if st == MENU_PAUSED { return "Paused" }
+    if st == MENU_ATTENTION { return "Attention" }
+    "Ready"
+}
+
+// Vector renderer matching mac_host.m's 20x20pt 5-state Menu Bar Icon
+priv fn draw_menu_glyph(mut c: ui.canvas.Ctx, sz: f32, state: i32, show_ring: bool, ring_color: ui.Color, listen_color: ui.Color, paused_mid: bool, elapsed_sec: u32) {
+    let sc = sz / 20.0
+    let cx = sz * 0.5
+    let cy = sz * 0.5
+    let center = ui.canvas.Pt.new(cx, cy)
+
+    let base_a: f32 = if state == MENU_PAUSED { 0.48 } else if state == MENU_ATTENTION { 0.55 } else { 0.94 }
+    let ink = ui.Color.srgb(255u8, 255u8, 255u8, base_a)
+    let core_r = (if state == MENU_TRACKING && show_ring { 5.2 } else { 5.8 }) * sc
+    let core_w = (if state == MENU_LISTENING { 1.80 } else { 1.55 }) * sc
+
+    // Open portal arc (gap on top-right in Y-down space)
+    c.arc(center, core_r, 0.14, 5.70, ui.canvas.StrokeStyle { width: core_w, ink, caps: ui.CAP_ROUND })
+
+    // Aperture snap dot
+    let dx = cx + 0.975 * core_r
+    let dy = cy - 0.218 * core_r
+    c.arc(ui.canvas.Pt.new(dx, dy), 0.75 * sc, 0.0, 6.28, ui.canvas.StrokeStyle { width: 1.5 * sc, ink, caps: ui.CAP_ROUND })
+
+    // Center state glyph
+    if state == MENU_READY || state == MENU_TRACKING {
+        let d = 2.6 * sc
+        let sk = ui.canvas.StrokeStyle { width: 1.25 * sc, ink, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(cx, cy - d), ui.canvas.Pt.new(cx, cy + d), sk)
+        c.line(ui.canvas.Pt.new(cx - d, cy), ui.canvas.Pt.new(cx + d, cy), sk)
+    } else if state == MENU_LISTENING {
+        let d = 3.1 * sc
+        let sk = ui.canvas.StrokeStyle { width: 1.45 * sc, ink: listen_color, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(cx, cy - d), ui.canvas.Pt.new(cx, cy + d), sk)
+        c.line(ui.canvas.Pt.new(cx - d, cy), ui.canvas.Pt.new(cx + d, cy), sk)
+    } else if state == MENU_PAUSED {
+        let sk = ui.canvas.StrokeStyle { width: 1.35 * sc, ink, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(cx - 1.4 * sc, cy - 1.9 * sc), ui.canvas.Pt.new(cx - 1.4 * sc, cy + 1.9 * sc), sk)
+        c.line(ui.canvas.Pt.new(cx + 1.4 * sc, cy - 1.9 * sc), ui.canvas.Pt.new(cx + 1.4 * sc, cy + 1.9 * sc), sk)
+    } else if state == MENU_ATTENTION {
+        c.arc(center, 1.95 * sc, 0.0, 6.28, ui.canvas.StrokeStyle { width: 1.25 * sc, ink, caps: ui.CAP_ROUND })
+    }
+
+    // Outer indicator ring
+    if state == MENU_TRACKING && show_ring {
+        let ring_r = 8.4 * sc
+        c.arc(center, ring_r, 0.0, 6.28, ui.canvas.StrokeStyle { width: 0.95 * sc, ink: ring_color.with_alpha(0.28), caps: ui.CAP_ROUND })
+        let frac = ((elapsed_sec % 3600u32).to_f32()) / 3600.0
+        let sweep = if frac * 6.283 < 0.65 { 0.65 } else { frac * 6.283 }
+        c.arc(center, ring_r, -1.5708, -1.5708 + sweep, ui.canvas.StrokeStyle { width: 1.40 * sc, ink: ring_color.with_alpha(0.95), caps: ui.CAP_ROUND })
+    } else if state == MENU_LISTENING {
+        let rr = 8.4 * sc
+        let sk = ui.canvas.StrokeStyle { width: 1.45 * sc, ink: listen_color.with_alpha(0.86), caps: ui.CAP_ROUND }
+        c.arc(center, rr, -0.66, 0.66, sk)
+        c.arc(center, rr, 2.48, 3.80, sk)
+    } else if state == MENU_PAUSED && paused_mid {
+        c.arc(center, 8.4 * sc, 0.0, 6.28, ui.canvas.StrokeStyle {
+            width: 1.0 * sc
+            ink: ink.with_alpha(0.32)
+            dash_period: 3.4 * sc
+            dash_duty: 0.42
+            caps: ui.CAP_DASH | ui.CAP_ROUND
+        })
+    } else if state == MENU_ATTENTION {
+        let amb = ui.Color.srgb(255u8, 174u8, 72u8, 1.0)
+        c.arc(ui.canvas.Pt.new(16.0 * sc, 4.2 * sc), 1.45 * sc, 0.0, 6.28, ui.canvas.StrokeStyle { width: 2.3 * sc, ink: amb, caps: ui.CAP_ROUND })
+    }
+}
+
+priv fn glass_card_style(mut v: ui.View<Msg>, pad_x: f32, pad_y: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.042))
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
+        border_w: 0.85
+        corners: .Squircle
+        radius: 14.0
+        pad: ui.Insets.xy(pad_x, pad_y)
+        glass: .Surface
+        glass_rim: .Some(ui.GlassRim {
+            width: 0.75
+            glow_spread: 6.0
+            glow: 0.014
+            prism: 0.0
+            sheen: 0.55
+            corner: 0.40
+            wash: 0.018
+        })
+    })
+}
+
+priv fn draw_glass_switch(mut v: ui.View<Msg>, key: str, checked: bool, accent: ui.Color, move msg: Msg) {
+    let track_bg = if checked { accent.with_alpha(0.90) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.12) }
+    let track_bdr = if checked { accent.with_alpha(0.55) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.12) }
+    let st_track = v.style(ui.Style {
+        bg: .Some(track_bg)
+        border: .Some(track_bdr)
+        border_w: 0.75
+        corners: .Capsule
+        pad: ui.Insets.all(2.0)
+        animate: true
+    })
+    let st_thumb = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.96))
+        corners: .Circle
+        shadow_blur: 2.0
+        shadow_dy: 0.6
+        shadow_alpha: 0.28
+        animate: true
+    })
+    let justify: ui.Justify = if checked { .End } else { .Start }
+    v.row(key, ui.Box { w: .Fixed(38.0), h: .Fixed(22.0), align: .Center, justify, style: st_track }) { mut v =>
+        v.on_click(move msg)
+        v.describe_switch(checked)
+        v.rect("${key}_k", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: st_thumb })
+    }
+}
+
+priv fn draw_icon_tile(mut v: ui.View<Msg>, key: str, symbol: str, tint: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(tint.with_alpha(0.14))
+        border: .Some(tint.with_alpha(0.24))
+        border_w: 0.75
+        corners: .Squircle
+        radius: 8.0
+    })
+    v.col(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.system_symbol("${key}_s", symbol, 14.0, 13.0, 1u8, ui.IconTint.Color { color: tint })
+    }
+}
+
+priv fn draw_status_dot(mut v: ui.View<Msg>, key: str, label: str, dot_color: ui.Color, st_tx: ui.StyleId) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        let st_d = v.style(ui.Style { bg: .Some(dot_color), corners: .Circle })
+        v.rect("${key}_d", ui.Box { w: .Fixed(6.5), h: .Fixed(6.5), style: st_d })
+        v.text("${key}_t", label, st_tx)
+    }
+}
+
+priv fn draw_seg_item(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let ink_on = ui.Color.srgb(255u8, 255u8, 255u8, 0.96)
+    let ink_off = ui.Color.srgb(255u8, 255u8, 255u8, 0.56)
+    let st = if active {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.13))
+            hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.16))
+            border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.18))
+            border_w: 0.75
+            corners: .Rounded
+            radius: 6.5
+            pad: ui.Insets.xy(10.0, 4.5)
+            color: .Some(ink_on)
+            font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+            glass: .Pill
+            glass_rim: .Some(ui.GlassRim { width: 0.7, glow_spread: 3.0, glow: 0.01, sheen: 0.60, corner: 0.32, wash: 0.02 })
+            animate: true
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.055))
+            pressed_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.09))
+            corners: .Rounded
+            radius: 6.5
+            pad: ui.Insets.xy(10.0, 4.5)
+            color: .Some(ink_off)
+            font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        })
+    }
+    v.button_styled(key, label, st, move msg)
+}
+
+priv fn draw_ghost_btn(mut v: ui.View<Msg>, key: str, symbol: str, label: str, move msg: Msg) {
+    let ink = ui.Color.srgb(255u8, 255u8, 255u8, 0.86)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.055))
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.11))
+        pressed_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.15))
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
+        border_w: 0.75
+        corners: .Rounded
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 5.0)
+        glass: .Pill
+        glass_rim: .Some(ui.GlassRim { width: 0.6, sheen: 0.45, corner: 0.25, wash: 0.01 })
+    })
+    let st_tx = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(11.5, ui.FACE_MEDIUM) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        if !symbol.is_empty() {
+            v.system_symbol("${key}_ic", symbol, 12.0, 11.0, 1u8, ui.IconTint.Color { color: ink })
+        }
+        v.text("${key}_tx", label, st_tx)
+    }
+}
+
+priv fn draw_nav_item(mut v: ui.View<Msg>, key: str, symbol: str, label: str, active: bool, accent: ui.Color, tab: NavTab) {
+    let ink = if active { ui.Color.srgb(255u8, 255u8, 255u8, 0.96) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.58) }
+    let ic_ink = if active { accent } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.48) }
+    let st = if active {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.095))
+            border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.13))
+            border_w: 0.75
+            corners: .Squircle
+            radius: 9.0
+            pad: ui.Insets.xy(10.0, 7.5)
+            glass: .Pill
+            glass_rim: .Some(ui.GlassRim { width: 0.65, sheen: 0.52, corner: 0.30, wash: 0.015 })
+            animate: true
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.05))
+            corners: .Squircle
+            radius: 9.0
+            pad: ui.Insets.xy(10.0, 7.5)
+        })
+    }
+    let st_tx = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(12.5, if active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }) })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 9.0, style: st }) { mut v =>
+        v.on_click(Msg.SetTab { tab })
+        v.system_symbol("${key}_i", symbol, 15.0, 13.0, 1u8, ui.IconTint.Color { color: ic_ink })
+        v.text("${key}_t", label, st_tx)
+    }
+}
+
+priv fn draw_rim_chip(mut v: ui.View<Msg>, key: str, label: str, active: bool, dot_rgb: (f32, f32, f32), mat: i32) {
+    let (r, g, b) = dot_rgb
+    let dot_c = ui.Color.srgb(u8_of(r), u8_of(g), u8_of(b), 1.0)
+    let ink = if active { ui.Color.srgb(255u8, 255u8, 255u8, 0.96) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.60) }
+    let st = if active {
+        v.style(ui.Style {
+            bg: .Some(dot_c.with_alpha(0.16))
+            border: .Some(dot_c.with_alpha(0.46))
+            border_w: 0.9
+            corners: .Rounded
+            radius: 8.0
+            pad: ui.Insets.xy(9.0, 5.0)
+            glass: .Pill
+            glass_rim: .Some(ui.GlassRim { width: 0.7, sheen: 0.55, corner: 0.30, wash: 0.02 })
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.035))
+            hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.075))
+            corners: .Rounded
+            radius: 8.0
+            pad: ui.Insets.xy(9.0, 5.0)
+        })
+    }
+    let st_dot = v.style(ui.Style { bg: .Some(dot_c), corners: .Circle })
+    let st_tx = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(11.5, if active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0, style: st }) { mut v =>
+        v.on_click(Msg.SetRim { mat })
+        v.rect("${key}_d", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: st_dot })
+        v.text("${key}_t", label, st_tx)
     }
 }
 
 pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
-    let bg_obsidian = ui.Color.from_rgb(0x060608u32, 1.0)
-    let card_bg     = ui.Color.from_rgb(0x101014u32, 1.0)
-    let card_border = ui.Color.from_rgb(0x232329u32, 1.0)
-    let accent      = accent_color(s.cfg)
-    let glow_border = if s.is_listening {
-        ui.Color.srgb(240u8, 68u8, 76u8, 0.78)
-    } else {
-        card_border
-    }
-
+    let accent    = accent_color(s.cfg)
     let ink_white = ui.Color.srgb(255u8, 255u8, 255u8, 0.96)
-    let ink_sub   = ui.Color.srgb(255u8, 255u8, 255u8, 0.56)
-    let ink_muted = ui.Color.srgb(255u8, 255u8, 255u8, 0.42)
+    let ink_sub   = ui.Color.srgb(255u8, 255u8, 255u8, 0.54)
+    let ink_muted = ui.Color.srgb(255u8, 255u8, 255u8, 0.38)
     let ink_green = ui.Color.srgb(76u8, 235u8, 143u8, 1.0)
     let ink_amber = ui.Color.srgb(255u8, 174u8, 72u8, 1.0)
-    let ink_rose  = ui.Color.srgb(255u8, 165u8, 170u8, 0.96)
+    let ink_blue  = ui.Color.srgb(104u8, 170u8, 255u8, 1.0)
 
-    let btn_pri_bg   = ui.Color.from_rgb(0x2E2E35u32, 1.0)
-    let btn_pri_hv   = ui.Color.from_rgb(0x3A3A44u32, 1.0)
-    let btn_dark_bg  = ui.Color.from_rgb(0x15151Au32, 1.0)
-    let btn_dark_hv  = ui.Color.from_rgb(0x1F1F26u32, 1.0)
-    let btn_sel_bg   = ui.Color.from_rgb(0x282832u32, 1.0)
-    let btn_sel_bdr  = ui.Color.srgb(255u8, 255u8, 255u8, 0.34)
-    let btn_idle_bdr = ui.Color.from_rgb(0x2A2A32u32, 1.0)
-    let badge_ok_bg  = ui.Color.srgb(30u8, 80u8, 52u8, 0.55)
-    let badge_wn_bg  = ui.Color.srgb(90u8, 56u8, 18u8, 0.55)
-    let badge_mw_bg  = ui.Color.srgb(120u8, 26u8, 34u8, 0.52)
-    let badge_rl_bg  = ui.Color.srgb(255u8, 255u8, 255u8, 0.08)
-
-    let st_onb_root = v.style(ui.Style {
-        bg: .Some(bg_obsidian)
-        pad: ui.Insets { left: 28.0, right: 28.0, top: 36.0, bottom: 24.0 }
+    let st_sidebar = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(10u8, 11u8, 16u8, 0.24))
+        pad: ui.Insets { left: 12.0, right: 12.0, top: 48.0, bottom: 16.0 }
     })
-    let st_main_root = v.style(ui.Style {
-        bg: .Some(bg_obsidian)
-        pad: ui.Insets { left: 24.0, right: 24.0, top: 40.0, bottom: 20.0 }
+    let st_canvas = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(8u8, 9u8, 14u8, 0.44))
+        pad: ui.Insets { left: 24.0, right: 24.0, top: 38.0, bottom: 20.0 }
     })
-    let st_onb_title = v.style(ui.Style {
-        color: .Some(ink_white)
-        font: ui.Font { size_pt: 26.0, face: ui.FACE_SEMIBOLD, align: .Center, ..ui.Font {} }
-    })
-    let st_h1 = v.style(ui.Style {
-        color: .Some(ink_white)
-        font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD)
-    })
-    let st_sub_c = v.style(ui.Style {
-        color: .Some(ink_sub)
-        font: ui.Font { size_pt: 13.0, face: ui.FACE_REGULAR, align: .Center, ..ui.Font {} }
-    })
-    let st_sec = v.style(ui.Style {
-        color: .Some(ink_white)
-        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
-    })
-    let st_label = v.style(ui.Style {
-        color: .Some(ink_sub)
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-    })
-    let st_muted = v.style(ui.Style {
-        color: .Some(ink_muted)
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
-    })
-    let st_kpi_val = v.style(ui.Style {
-        color: .Some(ink_white)
-        font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD)
-    })
-    let st_kpi_lbl = v.style(ui.Style {
-        color: .Some(ink_muted)
-        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
-    })
-    let st_tab_num = v.style(ui.Style {
-        color: .Some(ink_sub)
-        font: ui.Font { size_pt: 12.0, face: ui.FACE_TABULAR_MONO, align: .Right, ..ui.Font {} }
-    })
-    let st_card = v.style(ui.Style {
-        bg: .Some(card_bg)
-        border: .Some(card_border)
-        border_w: 1.0
-        radius: 12.0
-        pad: ui.Insets.xy(16.0, 14.0)
-    })
-    let st_kpi = v.style(ui.Style {
-        bg: .Some(card_bg)
-        border: .Some(card_border)
-        border_w: 1.0
-        radius: 11.0
-        pad: ui.Insets.xy(14.0, 12.0)
-    })
-    let st_glow_card = v.style(ui.Style {
-        bg: .Some(card_bg)
-        border: .Some(glow_border)
-        border_w: 1.2
-        radius: 12.0
-        pad: ui.Insets.xy(16.0, 13.0)
-    })
-    let st_seg_track = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x101014u32, 1.0))
-        border: .Some(card_border)
-        border_w: 1.0
+    let st_vdiv = v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.07)) })
+    let st_hdiv = v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.06)) })
+    let st_seg_well = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.28))
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.07))
+        border_w: 0.75
+        corners: .Squircle
         radius: 9.0
-        pad: ui.Insets.xy(3.0, 3.0)
+        pad: ui.Insets.all(2.5)
     })
-    let st_seg_idle = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.05))
-        pressed_bg: .Some(btn_sel_bg)
-        color: .Some(ink_sub)
-        radius: 6.5
-        pad: ui.Insets.xy(12.0, 5.0)
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-    })
-    let st_seg_on = v.style(ui.Style {
-        bg: .Some(btn_sel_bg)
-        hover_bg: .Some(btn_pri_hv)
-        pressed_bg: .Some(btn_sel_bg)
-        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14))
-        border_w: 1.0
-        color: .Some(ink_white)
-        radius: 6.5
-        pad: ui.Insets.xy(12.0, 5.0)
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-    })
-    let st_btn_pri = v.style(ui.Style {
-        bg: .Some(btn_pri_bg)
-        hover_bg: .Some(btn_pri_hv)
-        pressed_bg: .Some(btn_pri_bg)
-        border: .Some(btn_sel_bdr)
-        border_w: 1.0
-        color: .Some(ink_white)
-        radius: 8.0
-        pad: ui.Insets.xy(14.0, 6.0)
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-    })
+
+    let st_page_title = v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD) })
+    let st_page_sub   = v.style(ui.Style { color: .Some(ink_sub), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let st_eyebrow    = v.style(ui.Style { color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.42)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let st_row_t      = v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    let st_row_s      = v.style(ui.Style { color: .Some(ink_sub), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let st_muted      = v.style(ui.Style { color: .Some(ink_muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let st_kpi_val    = v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(21.0, ui.FACE_SEMIBOLD) })
+    let st_kpi_lbl    = v.style(ui.Style { color: .Some(ink_sub), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let st_tab_num    = v.style(ui.Style { color: .Some(ink_sub), font: ui.Font { size_pt: 11.5, face: ui.FACE_TABULAR_MONO, align: .Right, ..ui.Font {} } })
+    let st_tab_hi     = v.style(ui.Style { color: .Some(ink_white), font: ui.Font { size_pt: 11.5, face: ui.FACE_TABULAR_MONO, align: .Right, ..ui.Font {} } })
+    let st_delta_pos  = v.style(ui.Style { color: .Some(ink_green), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+    let st_delta_neg  = v.style(ui.Style { color: .Some(ink_amber.with_alpha(0.86)), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+    let st_delta_flat = v.style(ui.Style { color: .Some(ink_muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+
     let st_btn_accent = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(210u8, 48u8, 60u8, 0.90))
-        hover_bg: .Some(ui.Color.srgb(230u8, 58u8, 70u8, 0.95))
-        pressed_bg: .Some(ui.Color.srgb(185u8, 42u8, 52u8, 0.95))
+        bg: .Some(accent.with_alpha(0.90))
+        hover_bg: .Some(accent)
+        pressed_bg: .Some(accent.with_alpha(0.80))
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.16))
+        border_w: 0.75
         color: .Some(ink_white)
+        corners: .Rounded
         radius: 8.0
-        pad: ui.Insets.xy(14.0, 6.0)
+        pad: ui.Insets.xy(12.0, 5.5)
         font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-    })
-    let st_btn_sm_accent = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(210u8, 48u8, 60u8, 0.88))
-        hover_bg: .Some(ui.Color.srgb(230u8, 58u8, 70u8, 0.95))
-        pressed_bg: .Some(ui.Color.srgb(185u8, 42u8, 52u8, 0.95))
-        color: .Some(ink_white)
-        radius: 6.0
-        pad: ui.Insets.xy(9.0, 3.0)
-        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
     })
     let st_btn_danger = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(155u8, 34u8, 44u8, 0.88))
-        hover_bg: .Some(ui.Color.srgb(185u8, 44u8, 54u8, 0.96))
-        pressed_bg: .Some(ui.Color.srgb(130u8, 28u8, 38u8, 0.96))
+        bg: .Some(ui.Color.srgb(190u8, 42u8, 52u8, 0.88))
+        hover_bg: .Some(ui.Color.srgb(218u8, 54u8, 64u8, 0.96))
         color: .Some(ink_white)
-        radius: 6.0
+        corners: .Rounded
+        radius: 7.0
         pad: ui.Insets.xy(9.0, 4.0)
         font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
-    })
-    let st_chip = v.style(ui.Style {
-        bg: .Some(btn_dark_bg)
-        hover_bg: .Some(btn_dark_hv)
-        pressed_bg: .Some(btn_sel_bg)
-        border: .Some(btn_idle_bdr)
-        border_w: 1.0
-        color: .Some(ink_sub)
-        radius: 7.0
-        pad: ui.Insets.xy(10.0, 5.0)
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-    })
-    let st_chip_on = v.style(ui.Style {
-        bg: .Some(btn_sel_bg)
-        hover_bg: .Some(btn_pri_hv)
-        pressed_bg: .Some(btn_sel_bg)
-        border: .Some(btn_sel_bdr)
-        border_w: 1.0
-        color: .Some(ink_white)
-        radius: 7.0
-        pad: ui.Insets.xy(10.0, 5.0)
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
     })
     let st_link = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.06))
-        color: .Some(ink_muted)
+        color: .Some(ink_sub)
+        corners: .Rounded
         radius: 6.0
         pad: ui.Insets.xy(8.0, 4.0)
         font: ui.Font.sized(11.5, ui.FACE_REGULAR)
-    })
-    let st_bdg_ok_bg = v.style(ui.Style {
-        bg: .Some(badge_ok_bg)
-        border: .Some(ui.Color.srgb(76u8, 235u8, 143u8, 0.35))
-        border_w: 1.0
-        corners: .Capsule
-        pad: ui.Insets.xy(9.0, 3.0)
-    })
-    let st_bdg_ok_tx = v.style(ui.Style {
-        color: .Some(ink_green)
-        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
-    })
-    let st_bdg_wn_bg = v.style(ui.Style {
-        bg: .Some(badge_wn_bg)
-        border: .Some(ui.Color.srgb(255u8, 174u8, 72u8, 0.38))
-        border_w: 1.0
-        corners: .Capsule
-        pad: ui.Insets.xy(9.0, 3.0)
-    })
-    let st_bdg_wn_tx = v.style(ui.Style {
-        color: .Some(ink_amber)
-        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
-    })
-    let st_bdg_mw_bg = v.style(ui.Style {
-        bg: .Some(badge_mw_bg)
-        border: .Some(ui.Color.srgb(240u8, 72u8, 84u8, 0.34))
-        border_w: 1.0
-        corners: .Capsule
-        pad: ui.Insets.xy(8.0, 2.0)
-    })
-    let st_bdg_mw_tx = v.style(ui.Style {
-        color: .Some(ink_rose)
-        font: ui.Font.sized(10.5, ui.FACE_MEDIUM)
-    })
-    let st_bdg_rl_bg = v.style(ui.Style {
-        bg: .Some(badge_rl_bg)
-        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.12))
-        border_w: 1.0
-        corners: .Capsule
-        pad: ui.Insets.xy(8.0, 2.0)
-    })
-    let st_bdg_rl_tx = v.style(ui.Style {
-        color: .Some(ink_sub)
-        font: ui.Font.sized(10.5, ui.FACE_MEDIUM)
-    })
-    let st_div = v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.07)) })
-    let st_bar_track = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.07))
-        corners: .Capsule
-    })
-    let st_bar_fill = v.style(ui.Style {
-        bg: .Some(accent)
-        corners: .Capsule
     })
     let st_mark_onb = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
@@ -405,103 +579,110 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     let st_mark_hdr = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         border: .Some(ink_white)
-        border_w: 1.8
+        border_w: 1.7
         corners: .Circle
     })
-    let st_mark_dot = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(255u8, 70u8, 82u8, 1.0))
-        corners: .Circle
-    })
-    let st_ev = v.style(ui.Style {
-        color: .Some(if s.last_snapped { ink_green } else { ink_sub })
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-    })
+    let st_mark_dot = v.style(ui.Style { bg: .Some(accent), corners: .Circle })
+
+    let ready = s.mic_auth && s.ax_ok && s.tap_running && s.model_status == MODEL_READY
 
     // -------------------------------------------------------------------------
-    // MODE A: Minimal Onboarding Checklist
+    // MODE A: Unified Liquid Glass Onboarding Checklist
     // -------------------------------------------------------------------------
     if s.onboarding_mode {
         let model_ok = s.model_status == MODEL_READY
         let all_ok = s.mic_auth && s.ax_ok && model_ok
+        let st_onb_root = v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(8u8, 9u8, 14u8, 0.42))
+            pad: ui.Insets { left: 28.0, right: 28.0, top: 36.0, bottom: 24.0 }
+        })
+        let st_onb_t = v.style(ui.Style { color: .Some(ink_white), font: ui.Font { size_pt: 26.0, face: ui.FACE_SEMIBOLD, align: .Center, ..ui.Font {} } })
+        let st_onb_s = v.style(ui.Style { color: .Some(ink_sub), font: ui.Font { size_pt: 13.0, face: ui.FACE_REGULAR, align: .Center, ..ui.Font {} } })
+        let st_bar_tr = v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.08)), corners: .Capsule })
+        let st_bar_fl = v.style(ui.Style { bg: .Some(accent), corners: .Capsule })
 
         v.col("onb_root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, style: st_onb_root }) { mut v =>
             v.row("onb_top", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
                 if all_ok {
-                    v.button_styled("onb_skip", "Done", st_btn_pri, Msg.FinishSetup)
+                    v.button_styled("onb_done", "Done", st_btn_accent, Msg.FinishSetup)
                 } else {
                     v.button_styled("onb_skip", "Open App", st_link, Msg.FinishSetup)
                 }
             }
 
-            v.col("onb_mid", ui.Box { w: .Fixed(500.0), h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
-                v.col("onb_mark", ui.Box { w: .Fixed(38.0), h: .Fixed(38.0), align: .Center, justify: .Center, style: st_mark_onb }) { mut v =>
-                    v.rect("mk_d", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: st_mark_dot })
+            v.col("onb_mid", ui.Box { w: .Fixed(510.0), h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                v.col("onb_mark", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: st_mark_onb }) { mut v =>
+                    v.rect("onb_dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: st_mark_dot })
                 }
-                v.text("onb_t", "Set up Summon", st_onb_title)
-                v.text("onb_s", "Hold a key and say an app name. Everything runs locally on your Mac.", st_sub_c)
+                v.text("onb_t", "Set up Summon", st_onb_t)
+                v.text("onb_s", "Hold a key and say an app name. Everything runs locally on your Mac.", st_onb_s)
                 v.spacer("onb_sp", .Fixed(1.0), .Fixed(6.0))
 
-                v.col("onb_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: st_card }) { mut v =>
-                    // Speech model row (shown while downloading, loading, or error)
+                let st_onb_card = glass_card_style(mut v, 18.0, 16.0)
+                v.col("onb_card", ui.Box { w: .Fill, h: .Hug, gap: 14.0, style: st_onb_card }) { mut v =>
                     if !model_ok {
-                        v.col("onb_mdl", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                            v.row("onb_mdl_r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                                v.col("m_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                                    v.text("m_t", "Streaming speech model", st_sec)
-                                    let note = if s.model_status == MODEL_ERROR {
-                                        if s.model_note.is_empty() { "Download failed" } else { s.model_note }
-                                    } else if s.model_status == MODEL_LOADING {
-                                        "Loading speech model..."
-                                    } else {
-                                        "One-time 98 MB download (${s.model_progress}%)"
+                        v.col("onb_mdl", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                            v.row("onb_mdl_r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                                v.row("m_l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                                    draw_icon_tile(mut v, "m_ic", "waveform", ink_amber)
+                                    v.col("m_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                        v.text("m_t", "Streaming speech model", st_row_t)
+                                        let note = if s.model_status == MODEL_ERROR {
+                                            if s.model_note.is_empty() { "Download failed" } else { s.model_note }
+                                        } else if s.model_status == MODEL_LOADING {
+                                            "Loading speech model..."
+                                        } else {
+                                            "One-time 98 MB download (${s.model_progress}%)"
+                                        }
+                                        v.text("m_s", note, st_row_s)
                                     }
-                                    v.text("m_s", note, st_label)
                                 }
                                 if s.model_status == MODEL_ERROR {
-                                    v.button_styled("m_retry", "Retry", st_btn_pri, Msg.RetryModel)
-                                } else if s.model_status == MODEL_LOADING {
-                                    badge(mut v, "m_load", "Loading", st_bdg_wn_bg, st_bdg_wn_tx)
+                                    draw_ghost_btn(mut v, "m_retry", "arrow.clockwise", "Retry", Msg.RetryModel)
                                 } else {
-                                    badge(mut v, "m_pct", "${s.model_progress}%", st_bdg_wn_bg, st_bdg_wn_tx)
+                                    v.text("m_pct", "${s.model_progress}%", st_tab_hi)
                                 }
                             }
                             if s.model_status == MODEL_DOWNLOADING || s.model_status == MODEL_LOADING {
-                                let pct_val = if s.model_status == MODEL_LOADING { 98.0 } else { s.model_progress.to_f32() }
-                                let pct_f = pct_val / 100.0
-                                let fill_w = 464.0 * (if pct_f < 0.04 { 0.04 } else if pct_f > 1.0 { 1.0 } else { pct_f })
-                                v.row("m_bar", ui.Box { w: .Fixed(464.0), h: .Fixed(5.0), style: st_bar_track }) { mut v =>
-                                    v.rect("m_fill", ui.Box { w: .Fixed(fill_w), h: .Fixed(5.0), style: st_bar_fill })
+                                let pv = if s.model_status == MODEL_LOADING { 96.0 } else { s.model_progress.to_f32() }
+                                let fw = 474.0 * (if pv < 4.0 { 0.04 } else if pv > 100.0 { 1.0 } else { pv / 100.0 })
+                                v.row("m_bar", ui.Box { w: .Fixed(474.0), h: .Fixed(5.0), style: st_bar_tr }) { mut v =>
+                                    v.rect("m_fill", ui.Box { w: .Fixed(fw), h: .Fixed(5.0), style: st_bar_fl })
                                 }
                             }
                         }
-                        v.rect("onb_div0", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_div })
+                        v.rect("onb_d0", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
                     }
 
-                    // Microphone row
                     v.row("onb_mic", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
-                        v.col("mic_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                            v.text("mic_h", "Microphone", st_sec)
-                            v.text("mic_s", "Listens only while you trigger Summon. Audio stays on device.", st_label)
+                        v.row("mic_l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                            draw_icon_tile(mut v, "mic_ic", "mic.fill", if s.mic_auth { ink_green } else { ink_amber })
+                            v.col("mic_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("mic_h", "Microphone", st_row_t)
+                                v.text("mic_s", "Active only while summoning. AirPods stay in Hi-Fi stereo.", st_row_s)
+                            }
                         }
                         if s.mic_auth {
-                            badge(mut v, "mic_ok", "Ready", st_bdg_ok_bg, st_bdg_ok_tx)
+                            draw_status_dot(mut v, "mic_ok", "Granted", ink_green, st_row_s)
                         } else {
-                            v.button_styled("mic_btn", "Allow", st_btn_accent, Msg.AllowMic)
+                            v.button_styled("mic_btn", "Grant Access", st_btn_accent, Msg.AllowMic)
                         }
                     }
 
-                    v.rect("onb_div1", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_div })
+                    v.rect("onb_d1", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
 
-                    // Accessibility row
                     v.row("onb_ax", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
-                        v.col("ax_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                            v.text("ax_h", "Accessibility", st_sec)
-                            v.text("ax_s", "Detects your trigger key globally and raises matching windows.", st_label)
+                        v.row("ax_l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                            draw_icon_tile(mut v, "ax_ic", "hand.raised.fill", if s.ax_ok { ink_green } else { ink_amber })
+                            v.col("ax_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("ax_h", "Accessibility", st_row_t)
+                                v.text("ax_s", "Global trigger key and instant window switching.", st_row_s)
+                            }
                         }
                         if s.ax_ok {
-                            badge(mut v, "ax_ok", "Ready", st_bdg_ok_bg, st_bdg_ok_tx)
+                            draw_status_dot(mut v, "ax_ok", "Granted", ink_green, st_row_s)
                         } else {
-                            v.button_styled("ax_btn", "Allow", st_btn_accent, Msg.AllowAx)
+                            v.button_styled("ax_btn", "Open Settings", st_btn_accent, Msg.AllowAx)
                         }
                     }
                 }
@@ -511,287 +692,809 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                 }
 
                 if all_ok {
-                    v.row("try_strip", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0, style: st_glow_card }) { mut v =>
+                    let st_try = glass_card_style(mut v, 16.0, 14.0)
+                    v.row("try_strip", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0, style: st_try }) { mut v =>
                         v.col("try_l", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                            v.text("try_h", "Try it: ${format_hotkey_full(s.cfg)} and say an app", st_sec)
+                            v.text("try_h", "Try it: ${format_hotkey_full(s.cfg)} and say an app", st_row_t)
                             let ev = if s.last_event.is_empty() { "Waiting for your first summon..." } else { s.last_event }
-                            v.text("try_ev", ev, st_ev)
+                            v.text("try_ev", ev, st_row_s)
                         }
-                        v.button_styled("try_go", "Start using Summon", st_btn_accent, Msg.FinishSetup)
+                        v.button_styled("try_go", "Start Using Summon", st_btn_accent, Msg.FinishSetup)
                     }
                 }
             }
 
-            v.text("onb_ft", "Lives quietly in your menu bar. Zero cloud calls after model setup.", st_muted)
+            v.text("onb_ft", "Lives quietly in your menu bar. Zero cloud calls after setup.", st_muted)
         }
         return
     }
 
     // -------------------------------------------------------------------------
-    // MODE B: Main Window (History & Stats | Settings)
+    // MODE B: 4-Section Liquid Glass Shell
     // -------------------------------------------------------------------------
-    v.col("main_root", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: st_main_root }) { mut v =>
-        // Header + segmented 2-tab control
-        v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.row("brand", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-                v.col("bm", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: st_mark_hdr }) { mut v =>
-                    v.rect("bmc", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: st_mark_dot })
+    v.row("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // LEFT: Quiet Glass Sidebar (188pt)
+        v.col("sidebar", ui.Box { w: .Fixed(188.0), h: .Fill, justify: .SpaceBetween, style: st_sidebar }) { mut v =>
+            v.col("sb_top", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+                v.row("sb_brand", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                    v.col("bm", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: st_mark_hdr }) { mut v =>
+                        v.rect("bmc", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: st_mark_dot })
+                    }
+                    v.text("bm_t", "Summon", v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(15.5, ui.FACE_SEMIBOLD) }))
                 }
-                v.text("brand_t", "Summon", st_h1)
+
+                v.col("sb_nav", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    draw_nav_item(mut v, "nav_act", "clock.arrow.circlepath", "Activity", s.active_tab == .Activity, accent, .Activity)
+                    draw_nav_item(mut v, "nav_trg", "command", "Trigger", s.active_tab == .Trigger, accent, .Trigger)
+                    draw_nav_item(mut v, "nav_app", "sparkles", "Appearance", s.active_tab == .Appearance, accent, .Appearance)
+                    draw_nav_item(mut v, "nav_sys", "slider.horizontal.3", "System", s.active_tab == .System, accent, .System)
+                }
             }
-            v.row("tabs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0, style: st_seg_track }) { mut v =>
-                v.button_styled("tab_hist", "History", if s.active_tab == .History { st_seg_on } else { st_seg_idle }, Msg.SwitchHistory)
-                v.button_styled("tab_set", "Settings", if s.active_tab == .Settings { st_seg_on } else { st_seg_idle }, Msg.SwitchSettings)
+
+            v.col("sb_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                let st_pill = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.04))
+                    hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.08))
+                    border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.09))
+                    border_w: 0.75
+                    corners: .Squircle
+                    radius: 9.0
+                    pad: ui.Insets.xy(10.0, 8.0)
+                })
+                v.row("sb_stat", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, style: st_pill }) { mut v =>
+                    v.on_click(Msg.SetTab { tab: .System })
+                    let dc = if ready { ink_green } else { ink_amber }
+                    let lbl = if ready { format_keybind(s.cfg.hotkey) } else { "Setup Needed" }
+                    v.rect("sbs_d", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(dc), corners: .Circle }) })
+                    v.col("sbs_c", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("sbs_1", if ready { "Ready" } else { "Attention" }, v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(11.5, ui.FACE_MEDIUM) }))
+                        v.text("sbs_2", lbl, st_muted)
+                    }
+                }
+                v.text("sb_ver", "Summon 0.4.0 · Hex MIT", v.style(ui.Style { color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.30)), font: ui.Font.sized(10.5, ui.FACE_REGULAR) }))
             }
         }
 
-        // TAB 1: History & Stats
-        if s.active_tab == .History {
-            let mw_pct: u64 = if s.stats.total > 0u64 { (s.stats.midword_total * 100u64) / s.stats.total } else { 0u64 }
+        v.rect("sb_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: st_vdiv })
 
-            v.row("kpis", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                v.col("k0", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_kpi }) { mut v =>
-                    v.text("k0v", "${s.stats.total}", st_kpi_val)
-                    v.text("k0l", "Total Summons", st_kpi_lbl)
-                }
-                v.col("k1", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_kpi }) { mut v =>
-                    v.text("k1v", "${mw_pct}%", st_kpi_val)
-                    v.text("k1l", "Mid-Word Snaps", st_kpi_lbl)
-                }
-                v.col("k2", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_kpi }) { mut v =>
-                    v.text("k2v", fmt_ms(s.stats.avg_ms), st_kpi_val)
-                    v.text("k2l", "Avg Snap Time", st_kpi_lbl)
-                }
-                v.col("k3", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_kpi }) { mut v =>
-                    v.text("k3v", "${s.stats.unique_apps}", st_kpi_val)
-                    v.text("k3l", "Apps Reached", st_kpi_lbl)
-                }
-            }
-
-            // Top apps breakdown card
-            v.col("top_card", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: st_card }) { mut v =>
-                v.row("top_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.text("top_h", "Top Apps", st_sec)
-                    let fastest_lbl = if s.stats.fastest_ms > 0u64 { "Fastest: ${fmt_ms(s.stats.fastest_ms)}" } else { "" }
-                    v.text("top_f", fastest_lbl, st_muted)
-                }
-                v.rect("top_div", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_div })
-                if s.stats.top_apps.is_empty() {
-                    v.text("top_empty", "Your most-summoned apps appear here after your first switch.", st_label)
-                } else {
-                    let max_c = if s.stats.top_apps[0].count > 0u64 { s.stats.top_apps[0].count } else { 1u64 }
-                    for i in 0u64..s.stats.top_apps.len() {
-                        let a = s.stats.top_apps[i]
-                        let frac = a.count.to_f32() / max_c.to_f32()
-                        let bw = 420.0 * (if frac < 0.05 { 0.05 } else { frac })
-                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
-                            v.row("ta_nl_$i", ui.Box { w: .Fixed(140.0), h: .Hug, align: .Center }) { mut v =>
-                                v.text("ta_n_$i", a.app, st_sec)
-                            }
-                            v.row("ta_tr_$i", ui.Box { w: .Fixed(420.0), h: .Fixed(6.0), style: st_bar_track }) { mut v =>
-                                v.rect("ta_fl_$i", ui.Box { w: .Fixed(bw), h: .Fixed(6.0), style: st_bar_fill })
-                            }
-                            v.row("ta_cr_$i", ui.Box { w: .Fixed(36.0), h: .Hug, align: .Center, justify: .End }) { mut v =>
-                                v.text("ta_c_$i", "${a.count}", st_tab_num)
+        // RIGHT: Smoked Liquid Glass Content Canvas
+        v.col("canvas", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: st_canvas }) { mut v =>
+            if s.active_tab == .Activity {
+                // =============================================================
+                // TAB 1: ACTIVITY (Focus Duration + Summon Analytics + Deltas)
+                // =============================================================
+                let a = s.analytics
+                v.row("act_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.row("act_hl", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.text("act_t", "Activity", st_page_title)
+                        let st_live_pill = v.style(ui.Style {
+                            bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.05))
+                            border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
+                            border_w: 0.75
+                            corners: .Capsule
+                            pad: ui.Insets.xy(10.0, 3.5)
+                        })
+                        v.row("act_live", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0, style: st_live_pill }) { mut v =>
+                            if s.active_focus.state == .Tracking || s.active_focus.state == .Pending {
+                                draw_status_dot(mut v, "al_d", "${s.active_focus.app} · ${fmt_duration_ms(s.active_focus.active_ms)}", ink_green, st_row_s)
+                            } else if s.active_focus.state == .Paused {
+                                draw_status_dot(mut v, "al_d", "Paused · ${pause_reason_text(s.active_focus.pause_reason)}", ink_amber, st_row_s)
+                            } else if s.cfg.focus_scope == FOCUS_SCOPE_OFF {
+                                draw_status_dot(mut v, "al_d", "Timer off", ink_muted, st_muted)
+                            } else {
+                                let wt = if s.cfg.focus_scope == FOCUS_SCOPE_SUMMONED { "Summon to start timer" } else { "Waiting for focus" }
+                                draw_status_dot(mut v, "al_d", wt, ink_muted, st_muted)
                             }
                         }
                     }
+                    let paused_now = s.active_focus.state == .Paused && (s.active_focus.pause_reason & PAUSE_USER) != 0i32
+                    if s.cfg.focus_scope != FOCUS_SCOPE_OFF {
+                        draw_ghost_btn(mut v, "act_p", if paused_now { "play.fill" } else { "pause.fill" }, if paused_now { "Resume" } else { "Pause" }, Msg.ToggleFocusPause)
+                    }
                 }
-            }
 
-            // Recent timeline card (scrollable)
-            v.col("rec_card", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: st_card }) { mut v =>
-                v.row("rec_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.text("rec_h", "Recent Summons", st_sec)
-                    if !s.history.is_empty() {
-                        let clr_lbl = if s.confirm_clear { "Confirm Clear" } else { "Clear History" }
-                        let clr_st = if s.confirm_clear { st_btn_danger } else { st_link }
-                        v.button_styled("rec_clr", clr_lbl, clr_st, Msg.ClearHistory)
+                v.row("act_rng", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.row("rng_seg", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0, style: st_seg_well }) { mut v =>
+                        draw_seg_item(mut v, "r_t", "Today", s.active_range == .Today, Msg.SetRange { range: .Today })
+                        draw_seg_item(mut v, "r_7", "7d", s.active_range == .Days7, Msg.SetRange { range: .Days7 })
+                        draw_seg_item(mut v, "r_30", "30d", s.active_range == .Days30, Msg.SetRange { range: .Days30 })
+                        draw_seg_item(mut v, "r_a", "All", s.active_range == .All, Msg.SetRange { range: .All })
                     }
+                    v.text("rng_cmp", a.compare_label, st_muted)
                 }
-                v.rect("rec_div", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_div })
-                if s.history.is_empty() {
-                    v.col("rec_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
-                        v.text("re_1", "No summons logged yet", st_sec)
-                        v.text("re_2", "${format_hotkey_full(s.cfg)} and say any open app or window name.", st_label)
-                    }
-                } else {
-                    v.scroll("rec_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-                        let total = s.history.len()
-                        let show_n: u64 = if total > 60u64 { 60u64 } else { total }
-                        for i in 0u64..show_n {
-                            let idx = total - 1u64 - i
-                            let e = s.history[idx]
-                            let label = if !e.window.is_empty() && e.window != e.app { "${e.app} · ${e.window}" } else { e.app }
-                            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-                                v.row("hl_$i", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                                    v.text("hn_$i", label, st_sec)
-                                    if !e.spoken.is_empty() {
-                                        v.text("hs_$i", "\"${e.spoken}\"", st_muted)
-                                    }
-                                }
-                                v.row("hr_$i", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                                    if e.midword {
-                                        badge(mut v, "hm_$i", "mid-word", st_bdg_mw_bg, st_bdg_mw_tx)
-                                    } else {
-                                        badge(mut v, "hm_$i", "release", st_bdg_rl_bg, st_bdg_rl_tx)
-                                    }
-                                    v.row("htw_$i", ui.Box { w: .Fixed(56.0), h: .Hug, align: .Center, justify: .End }) { mut v =>
-                                        v.text("ht_$i", format_age(s.now_sec, e.ts_sec), st_muted)
-                                    }
+
+                v.scroll("act_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: v.style(ui.Style { scroll_fade_top: 12u8 }) }) { mut v =>
+                    // 4 KPI Cards with deltas
+                    v.row("kpis", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                        let st_k = glass_card_style(mut v, 13.0, 11.0)
+                        let mw_pct: u64 = if a.total_summons > 0u64 { (a.total_midword * 100u64) / a.total_summons } else { 0u64 }
+
+                        v.col("k0", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_k }) { mut v =>
+                            v.row("k0r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("k0v", fmt_duration_ms(a.total_focus_ms), st_kpi_val)
+                                let dt = fmt_focus_delta(a.focus_delta, if a.focus_delta.diff_i64 < 0i64 { a.total_focus_ms + (-a.focus_delta.diff_i64).to_u64() } else { a.total_focus_ms - a.focus_delta.diff_i64.to_u64() })
+                                if !dt.is_empty() {
+                                    v.text("k0d", dt, if a.focus_delta.diff_i64 > 0i64 || a.focus_delta.kind == .New { st_delta_pos } else if a.focus_delta.diff_i64 < 0i64 { st_delta_neg } else { st_delta_flat })
                                 }
                             }
+                            v.text("k0l", "Focus Time · ${a.total_sessions} sess", st_kpi_lbl)
+                        }
+                        v.col("k1", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_k }) { mut v =>
+                            v.row("k1r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("k1v", "${a.total_summons}", st_kpi_val)
+                                let prev_s = if a.summon_delta.diff_i64 < 0i64 { a.total_summons + (-a.summon_delta.diff_i64).to_u64() } else { a.total_summons - a.summon_delta.diff_i64.to_u64() }
+                                let dt = fmt_count_delta(a.summon_delta, prev_s)
+                                if !dt.is_empty() {
+                                    v.text("k1d", dt, if a.summon_delta.diff_i64 > 0i64 || a.summon_delta.kind == .New { st_delta_pos } else if a.summon_delta.diff_i64 < 0i64 { st_delta_neg } else { st_delta_flat })
+                                }
+                            }
+                            v.text("k1l", "Summons (${mw_pct}%)", st_kpi_lbl)
+                        }
+                        v.col("k2", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_k }) { mut v =>
+                            v.row("k2r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("k2v", if a.avg_session_ms > 0u64 { fmt_duration_ms(a.avg_session_ms) } else { "-" }, st_kpi_val)
+                                if a.session_delta.kind == .Value && a.session_delta.diff_i64 != 0i64 {
+                                    v.text("k2d", fmt_signed_duration_ms(a.session_delta.diff_i64), if a.session_delta.diff_i64 > 0i64 { st_delta_pos } else { st_delta_neg })
+                                }
+                            }
+                            v.text("k2l", "Avg Session · ${a.unique_apps} apps", st_kpi_lbl)
+                        }
+                        v.col("k3", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_k }) { mut v =>
+                            v.row("k3r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("k3v", fmt_ms(a.avg_snap_ms), st_kpi_val)
+                                if a.snap_delta.kind == .Value && a.snap_delta.diff_i64 != 0i64 {
+                                    let sd = if a.snap_delta.diff_i64 < 0i64 { "${a.snap_delta.diff_i64}ms" } else { "+${a.snap_delta.diff_i64}ms" }
+                                    v.text("k3d", sd, if a.snap_delta.diff_i64 < 0i64 { st_delta_pos } else { st_delta_neg })
+                                }
+                            }
+                            v.text("k3l", if a.fastest_snap_ms > 0u64 { "Avg Snap · best ${fmt_ms(a.fastest_snap_ms)}" } else { "Avg Snap" }, st_kpi_lbl)
                         }
                     }
-                }
-            }
-        } else {
-            // TAB 2: Settings
-            v.scroll("set_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
-                // Trigger Keybind card
-                v.col("s_hk", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: st_card }) { mut v =>
-                    v.row("hk_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                        v.text("hk_h", "Trigger Keybind", st_sec)
-                        badge(mut v, "hk_cur", format_hotkey_full(s.cfg), st_bdg_rl_bg, st_bdg_rl_tx)
-                    }
-                    v.row("hk_mode", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        v.text("hkm_l", "Mode", st_label)
-                        v.button_styled("m_hold", "Hold", if s.cfg.hotkey_mode == MODE_HOLD { st_chip_on } else { st_chip }, Msg.SetModeHold)
-                        v.button_styled("m_dtap", "Double-tap", if s.cfg.hotkey_mode == MODE_DOUBLE_TAP { st_chip_on } else { st_chip }, Msg.SetModeDoubleTap)
-                    }
-                    v.row("hk_keys", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                        v.button_styled("k_lo", "Left ⌥", if s.cfg.hotkey_kind == KEY_LEFT_OPT { st_chip_on } else { st_chip }, Msg.SetHotkeyKind { kind: KEY_LEFT_OPT })
-                        v.button_styled("k_ro", "Right ⌥", if s.cfg.hotkey_kind == KEY_RIGHT_OPT { st_chip_on } else { st_chip }, Msg.SetHotkeyKind { kind: KEY_RIGHT_OPT })
-                        v.button_styled("k_lc", "Left ⌘", if s.cfg.hotkey_kind == KEY_LEFT_CMD { st_chip_on } else { st_chip }, Msg.SetHotkeyKind { kind: KEY_LEFT_CMD })
-                        v.button_styled("k_rc", "Right ⌘", if s.cfg.hotkey_kind == KEY_RIGHT_CMD { st_chip_on } else { st_chip }, Msg.SetHotkeyKind { kind: KEY_RIGHT_CMD })
-                        v.button_styled("k_lct", "Left ⌃", if s.cfg.hotkey_kind == KEY_LEFT_CTRL { st_chip_on } else { st_chip }, Msg.SetHotkeyKind { kind: KEY_LEFT_CTRL })
-                        v.button_styled("k_rct", "Right ⌃", if s.cfg.hotkey_kind == KEY_RIGHT_CTRL { st_chip_on } else { st_chip }, Msg.SetHotkeyKind { kind: KEY_RIGHT_CTRL })
-                        v.button_styled("k_fn", "Fn", if s.cfg.hotkey_kind == KEY_FN { st_chip_on } else { st_chip }, Msg.SetHotkeyKind { kind: KEY_FN })
-                    }
-                    v.row("hk_cust", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-                        if s.capturing_key {
-                            badge(mut v, "hkc_cap", "Press a key combo (Esc cancels)...", st_bdg_wn_bg, st_bdg_wn_tx)
+
+                    // Activity Bar Chart
+                    let st_chart = glass_card_style(mut v, 16.0, 12.0)
+                    v.col("ch_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: st_chart }) { mut v =>
+                        let ch_t = match s.active_range {
+                            .Today => "Hourly Focus"
+                            .Days7 => "Daily Focus"
+                            .Days30 => "30-Day Focus"
+                            .All => "Recent Days"
+                        }
+                        v.row("ch_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("ch_t", ch_t, st_row_t)
+                            v.text("ch_avg", if a.bar_avg_ms > 0u64 { "Avg ${fmt_duration_ms(a.bar_avg_ms)}" } else { "No focus logged yet" }, st_muted)
+                        }
+                        if a.bars.is_empty() {
+                            v.text("ch_empty", "Switch to an app with Summon to start charting focus time.", st_row_s)
                         } else {
-                            v.text("hkc_t", "Or bind a custom shortcut (e.g. ⌥ Space, F5).", st_muted)
-                        }
-                        v.row("hkc_r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                            if s.cfg.hotkey_kind == KEY_CUSTOM && !s.cfg.hotkey_label.is_empty() && !s.capturing_key {
-                                badge(mut v, "hkc_pill", s.cfg.hotkey_label, st_bdg_ok_bg, st_bdg_ok_tx)
-                            }
-                            v.button_styled("hkc_b", if s.capturing_key { "Cancel" } else { "Record Shortcut" }, if s.capturing_key { st_btn_pri } else { st_chip }, Msg.ToggleCapture)
-                        }
-                    }
-                }
-
-                // HUD Appearance & Customization card
-                v.col("s_hud", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: st_card }) { mut v =>
-                    v.row("hud_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                        v.text("hud_h", "HUD Appearance", st_sec)
-                        v.button_styled("hud_test", "Preview HUD", st_chip, Msg.PreviewHud)
-                    }
-                    v.row("hud_pos", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        v.text("hp_l", "Position", st_label)
-                        v.button_styled("hp_t", "Top", if s.cfg.hud_pos == HUD_POS_TOP { st_chip_on } else { st_chip }, Msg.SetHudPos { pos: HUD_POS_TOP })
-                        v.button_styled("hp_b", "Bottom", if s.cfg.hud_pos == HUD_POS_BOTTOM { st_chip_on } else { st_chip }, Msg.SetHudPos { pos: HUD_POS_BOTTOM })
-                    }
-                    v.row("hud_rim", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        v.text("hr_l", "Rim Style", st_label)
-                        v.button_styled("rm_s", "Sanguine", if s.cfg.rim_mat == RIM_SANGUINE { st_chip_on } else { st_chip }, Msg.SetRim { mat: RIM_SANGUINE })
-                        v.button_styled("rm_p", "Pearl", if s.cfg.rim_mat == RIM_PEARL { st_chip_on } else { st_chip }, Msg.SetRim { mat: RIM_PEARL })
-                        v.button_styled("rm_pr", "Prism", if s.cfg.rim_mat == RIM_PRISM { st_chip_on } else { st_chip }, Msg.SetRim { mat: RIM_PRISM })
-                        v.button_styled("rm_c", "Custom", if s.cfg.rim_mat == RIM_CUSTOM { st_chip_on } else { st_chip }, Msg.SetRim { mat: RIM_CUSTOM })
-                    }
-                    if s.cfg.rim_mat == RIM_CUSTOM {
-                        v.row("hud_sw", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                            v.text("sw_l", "Custom Color", st_label)
-                            for i in 0i32..8i32 {
-                                let (sr, sg, sb) = swatch_rgb(i)
-                                let active = color_eq(s.cfg.custom_r, s.cfg.custom_g, s.cfg.custom_b, sr, sg, sb)
-                                let st_sw = v.style(ui.Style {
-                                    bg: .Some(ui.Color.srgb(u8_of(sr), u8_of(sg), u8_of(sb), 1.0))
-                                    border: .Some(if active { ink_white } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.22) })
-                                    border_w: if active { 2.0 } else { 1.0 }
-                                    corners: .Circle
-                                    pad: ui.Insets.zero()
-                                })
-                                v.button_box("sw_$i", "", .Fixed(22.0), .Fixed(22.0), st_sw, Msg.SetCustomColor { ix: i })
-                            }
-                        }
-                        v.row("hud_hue", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 3.0 }) { mut v =>
-                            v.text("hue_l", "Hue Strip", st_label)
-                            for j in 8i32..20i32 {
-                                let (hr, hg, hb) = swatch_rgb(j)
-                                let active = color_eq(s.cfg.custom_r, s.cfg.custom_g, s.cfg.custom_b, hr, hg, hb)
-                                let st_h = v.style(ui.Style {
-                                    bg: .Some(ui.Color.srgb(u8_of(hr), u8_of(hg), u8_of(hb), 1.0))
-                                    border: .Some(if active { ink_white } else { ui.Color.clear() })
-                                    border_w: if active { 1.8 } else { 0.0 }
-                                    radius: 4.0
-                                    pad: ui.Insets.zero()
-                                })
-                                v.button_box("hue_$j", "", .Fixed(22.0), .Fixed(18.0), st_h, Msg.SetCustomColor { ix: j })
-                            }
-                        }
-                    }
-                    v.row("hud_glw", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        v.text("gl_l", "Glow", st_label)
-                        v.button_styled("gl_0", "Subtle", if s.cfg.glow_gain < 0.85 { st_chip_on } else { st_chip }, Msg.SetGlow { ix: 0i32 })
-                        v.button_styled("gl_1", "Balanced", if s.cfg.glow_gain >= 0.85 && s.cfg.glow_gain < 1.18 { st_chip_on } else { st_chip }, Msg.SetGlow { ix: 1i32 })
-                        v.button_styled("gl_2", "Vivid", if s.cfg.glow_gain >= 1.18 && s.cfg.glow_gain < 1.52 { st_chip_on } else { st_chip }, Msg.SetGlow { ix: 2i32 })
-                        v.button_styled("gl_3", "Intense", if s.cfg.glow_gain >= 1.52 { st_chip_on } else { st_chip }, Msg.SetGlow { ix: 3i32 })
-                    }
-                }
-
-                // System card
-                v.col("s_sys", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: st_card }) { mut v =>
-                    v.row("sys_ll", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                        v.col("ll_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                            v.text("ll_h", "Launch at Login", st_sec)
-                            v.text("ll_s", "Start Summon quietly in the menu bar when you sign in.", st_label)
-                        }
-                        v.button_styled("ll_b", if s.cfg.launch_at_login { "Enabled" } else { "Off" }, if s.cfg.launch_at_login { st_chip_on } else { st_chip }, Msg.ToggleLaunchAtLogin)
-                    }
-                    v.rect("sys_div0", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_div })
-                    v.row("sys_wm", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                        v.col("wm_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                            v.text("wm_h", "Keep Mic Warm", st_sec)
-                            v.text("wm_s", "Instant mid-word snap. Turn off if using AirPods.", st_label)
-                        }
-                        v.button_styled("wm_b", if s.cfg.warm_mic { "Enabled" } else { "Off" }, if s.cfg.warm_mic { st_chip_on } else { st_chip }, Msg.ToggleWarmMic)
-                    }
-                    v.rect("sys_div", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_div })
-                    v.row("sys_p", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                        v.row("sys_badges", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                            v.row("sp_mw", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-                                if s.mic_auth {
-                                    badge(mut v, "sp_m", "Mic Ready", st_bdg_ok_bg, st_bdg_ok_tx)
-                                } else {
-                                    badge(mut v, "sp_m", "Mic Needed", st_bdg_wn_bg, st_bdg_wn_tx)
-                                    v.button_styled("sp_ma", "Allow", st_btn_sm_accent, Msg.AllowMic)
+                            let bg_gap: f32 = if a.bars.len() > 20u64 { 3.0 } else { 6.0 }
+                            v.row("ch_bars", ui.Box { w: .Fill, h: .Fixed(64.0), align: .End, gap: bg_gap }) { mut v =>
+                                for i in 0u64..a.bars.len() {
+                                    let b = a.bars[i]
+                                    let frac = b.focus_ms.to_f32() / a.bar_max_ms.to_f32()
+                                    let bh: f32 = if b.focus_ms == 0u64 { 3.0 } else if frac < 0.08 { 5.0 } else { 62.0 * frac }
+                                    let bc = if b.focus_ms == 0u64 {
+                                        ui.Color.srgb(255u8, 255u8, 255u8, 0.08)
+                                    } else if b.is_current {
+                                        accent
+                                    } else {
+                                        accent.with_alpha(0.55)
+                                    }
+                                    v.rect("cb_$i", ui.Box { w: .Fill, h: .Fixed(bh), style: v.style(ui.Style { bg: .Some(bc), corners: .Capsule }) })
                                 }
                             }
-                            v.row("sp_aw", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-                                if s.ax_ok {
-                                    badge(mut v, "sp_a", "AX Ready", st_bdg_ok_bg, st_bdg_ok_tx)
+                            v.row("ch_lbls", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: bg_gap }) { mut v =>
+                                for i in 0u64..a.bars.len() {
+                                    v.col("cl_$i", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                        v.text("clt_$i", a.bars[i].label, v.style(ui.Style { color: .Some(ink_muted), font: ui.Font.sized(9.5, ui.FACE_REGULAR) }))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Unified Apps Breakdown (Focus + Summons + Delta + real macOS icons!)
+                    let st_apps = glass_card_style(mut v, 16.0, 12.0)
+                    v.col("ap_card", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: st_apps }) { mut v =>
+                        v.row("ap_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("ap_t", "Apps", st_row_t)
+                            v.row("ap_sort", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: st_seg_well }) { mut v =>
+                                draw_seg_item(mut v, "as_f", "Focus", !s.sort_by_summons, Msg.SetAppSort { by_summons: false })
+                                draw_seg_item(mut v, "as_s", "Summons", s.sort_by_summons, Msg.SetAppSort { by_summons: true })
+                            }
+                        }
+                        v.rect("ap_div", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+                        if a.apps.is_empty() {
+                            v.text("ap_empty", "Apps you summon and focus appear here with time, count, and change.", st_row_s)
+                        } else {
+                            let max_f = if a.apps[0].focus_ms > 0u64 { a.apps[0].focus_ms } else { 1u64 }
+                            let max_s = if a.apps[0].summons > 0u64 { a.apps[0].summons } else { 1u64 }
+                            let show_lim: u64 = if s.show_all_apps || a.apps.len() <= 6u64 { a.apps.len() } else { 6u64 }
+                            for i in 0u64..show_lim {
+                                let row = a.apps[i]
+                                let frac = if s.sort_by_summons {
+                                    row.summons.to_f32() / max_s.to_f32()
                                 } else {
-                                    badge(mut v, "sp_a", "AX Needed", st_bdg_wn_bg, st_bdg_wn_tx)
-                                    v.button_styled("sp_aa", "Allow", st_btn_sm_accent, Msg.AllowAx)
+                                    row.focus_ms.to_f32() / max_f.to_f32()
+                                }
+                                let bw = 180.0 * (if frac < 0.04 { 0.04 } else if frac > 1.0 { 1.0 } else { frac })
+                                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                                    v.row("apn_$i", ui.Box { w: .Fixed(132.0), h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                                        if !row.bundle_path.is_empty() {
+                                            v.icon("api_$i", row.bundle_path, ui.Size.new(16.0, 16.0), ui.IconSpec { kind: ui.IconKind.File, tint: ui.IconTint.Native { alpha: 1.0 } })
+                                        } else {
+                                            let dc = if row.is_live { ink_green } else { accent.with_alpha(0.75) }
+                                            v.rect("apd_$i", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(dc), corners: .Circle }) })
+                                        }
+                                        v.text("apt_$i", row.app, st_row_t)
+                                    }
+                                    v.row("aptr_$i", ui.Box { w: .Fixed(180.0), h: .Fixed(5.5), style: v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.07)), corners: .Capsule }) }) { mut v =>
+                                        let fc = if row.is_live { ink_green } else { accent }
+                                        v.rect("apfl_$i", ui.Box { w: .Fixed(bw), h: .Fixed(5.5), style: v.style(ui.Style { bg: .Some(fc), corners: .Capsule }) })
+                                    }
+                                    v.row("apft_$i", ui.Box { w: .Fixed(54.0), h: .Hug, justify: .End }) { mut v =>
+                                        v.text("apftv_$i", if row.focus_ms > 0u64 { fmt_duration_ms(row.focus_ms) } else { "-" }, st_tab_hi)
+                                    }
+                                    v.row("apsh_$i", ui.Box { w: .Fixed(34.0), h: .Hug, justify: .End }) { mut v =>
+                                        v.text("apshv_$i", if row.share_pct > 0u64 { "${row.share_pct}%" } else { "" }, st_tab_num)
+                                    }
+                                    v.row("apsu_$i", ui.Box { w: .Fixed(34.0), h: .Hug, justify: .End }) { mut v =>
+                                        v.text("apsuv_$i", if row.summons > 0u64 { "${row.summons}x" } else { "-" }, st_tab_num)
+                                    }
+                                    if !(s.active_range is .All) {
+                                        v.row("apdl_$i", ui.Box { w: .Fixed(46.0), h: .Hug, justify: .End }) { mut v =>
+                                            let dl_txt = if row.delta_is_new { "new" } else if row.delta_ms_i64 != 0i64 { fmt_signed_duration_ms(row.delta_ms_i64) } else { "" }
+                                            let dl_st = if row.delta_is_new || row.delta_ms_i64 > 0i64 { st_delta_pos } else if row.delta_ms_i64 < 0i64 { st_delta_neg } else { st_delta_flat }
+                                            v.text("apdlv_$i", dl_txt, dl_st)
+                                        }
+                                    }
+                                }
+                            }
+                            if a.apps.len() > 6u64 {
+                                v.button_styled("ap_more", if s.show_all_apps { "Show fewer" } else { "Show all (${a.apps.len()})" }, st_link, Msg.ToggleShowAllApps)
+                            }
+                        }
+                    }
+
+                    // Filterable Timeline
+                    let st_tl = glass_card_style(mut v, 16.0, 12.0)
+                    v.col("tl_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: st_tl }) { mut v =>
+                        v.row("tl_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.row("tl_hl", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                                v.text("tl_t", "Timeline", st_row_t)
+                                v.row("tl_f", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: st_seg_well }) { mut v =>
+                                    draw_seg_item(mut v, "tf_a", "All", s.timeline_filter == .All, Msg.SetTimelineFilter { filter: .All })
+                                    draw_seg_item(mut v, "tf_s", "Summons", s.timeline_filter == .Summons, Msg.SetTimelineFilter { filter: .Summons })
+                                    draw_seg_item(mut v, "tf_f", "Focus", s.timeline_filter == .Focus, Msg.SetTimelineFilter { filter: .Focus })
+                                }
+                            }
+                            if !s.history.is_empty() || !s.focus_sessions.is_empty() {
+                                let cl_lbl = if s.confirm_clear { "Confirm Clear" } else { "Clear" }
+                                v.button_styled("tl_clr", cl_lbl, if s.confirm_clear { st_btn_danger } else { st_link }, Msg.ClearActivity)
+                            }
+                        }
+                        v.rect("tl_div", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+
+                        let shown: u64 = 0u64
+                        if s.timeline_filter != .Focus && !s.history.is_empty() {
+                            let htot = s.history.len()
+                            let hlim: u64 = if htot > 12u64 { 12u64 } else { htot }
+                            for i in 0u64..hlim {
+                                let e = s.history[htot - 1u64 - i]
+                                shown += 1u64
+                                v.row("ths_$i", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                                    v.row("thl_$i", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                        v.system_symbol("thi_$i", "mic.fill", 12.0, 10.5, 1u8, ui.IconTint.Color { color: accent.with_alpha(0.85) })
+                                        let lbl = if !e.window.is_empty() && e.window != e.app { "${e.app} · ${e.window}" } else { e.app }
+                                        v.text("thn_$i", lbl, st_row_t)
+                                        if !e.spoken.is_empty() { v.text("thq_$i", "\"${e.spoken}\"", st_muted) }
+                                    }
+                                    v.row("thr_$i", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                        v.text("thm_$i", if e.midword { "mid-word" } else { "release" }, if e.midword { st_delta_pos } else { st_muted })
+                                        v.row("tht_$i", ui.Box { w: .Fixed(52.0), h: .Hug, justify: .End }) { mut v =>
+                                            v.text("thtv_$i", format_age(s.now_sec, e.ts_sec), st_muted)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if s.timeline_filter != .Summons && !s.focus_sessions.is_empty() {
+                            let ftot = s.focus_sessions.len()
+                            let flim: u64 = if ftot > 12u64 { 12u64 } else { ftot }
+                            for i in 0u64..flim {
+                                let fs = s.focus_sessions[ftot - 1u64 - i]
+                                shown += 1u64
+                                v.row("thf_$i", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                                    v.row("thfl_$i", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                        v.system_symbol("thfi_$i", "timer", 12.0, 10.5, 1u8, ui.IconTint.Color { color: ink_green.with_alpha(0.85) })
+                                        v.text("thfn_$i", fs.app, st_row_t)
+                                        if fs.via_summon { v.text("thfs_$i", "summoned", st_delta_pos) }
+                                    }
+                                    v.row("thfr_$i", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                        v.text("thfd_$i", fmt_duration_ms(fs.duration_ms), st_tab_hi)
+                                        v.row("thft_$i", ui.Box { w: .Fixed(52.0), h: .Hug, justify: .End }) { mut v =>
+                                            v.text("thftv_$i", format_age(s.now_sec, fs.end_ts_sec), st_muted)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if shown == 0u64 {
+                            v.text("tl_empty", "Nothing logged yet. ${format_hotkey_full(s.cfg)} and name an app.", st_row_s)
+                        }
+                    }
+                }
+            } else if s.active_tab == .Trigger {
+                // =============================================================
+                // TAB 2: TRIGGER (Unified Keycap Recorder + Smart Audio Routing)
+                // =============================================================
+                v.col("tr_hdr", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("tr_t", "Trigger", st_page_title)
+                    v.text("tr_s", "One keybind recorder and AirPods-safe microphone routing.", st_page_sub)
+                }
+
+                v.scroll("tr_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+                    v.text("tr_eb1", "SHORTCUT", st_eyebrow)
+                    let st_hk = glass_card_style(mut v, 16.0, 14.0)
+                    v.col("hk_card", ui.Box { w: .Fill, h: .Hug, gap: 13.0, style: st_hk }) { mut v =>
+                        let cap_trig = s.capturing_key && s.capture_target == CAPTURE_TRIGGER
+                        v.row("hk_r1", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                            v.col("hkr1_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("hkr1_h", "Summon Shortcut", st_row_t)
+                                let sub = if cap_trig {
+                                    if !s.capture_preview.is_empty() { "Holding ${s.capture_preview} (release for modifier, or add a key)" } else { "Press any modifier, F1-F20, or key chord (Esc cancels)" }
+                                } else {
+                                    "Click to record a bare modifier, F-key, or chord."
+                                }
+                                v.text("hkr1_s", sub, st_row_s)
+                            }
+                            let key_lbl = if cap_trig {
+                                if !s.capture_preview.is_empty() { s.capture_preview.clone() } else { "Listening..." }
+                            } else {
+                                format_keybind(s.cfg.hotkey)
+                            }
+                            let st_kc = v.style(ui.Style {
+                                bg: .Some(if cap_trig { accent.with_alpha(0.20) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.08) })
+                                hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.13))
+                                border: .Some(if cap_trig { accent } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.22) })
+                                border_w: if cap_trig { 1.4 } else { 0.9 }
+                                corners: .Squircle
+                                radius: 9.0
+                                pad: ui.Insets.xy(16.0, 8.0)
+                                color: .Some(ink_white)
+                                font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                                glass: .Pill
+                                glass_rim: .Some(ui.GlassRim { width: 0.75, sheen: 0.65, corner: 0.36, wash: 0.025 })
+                            })
+                            v.button_styled("hk_cap", key_lbl, st_kc, if cap_trig { Msg.CancelCapture } else { Msg.StartCapture { target: CAPTURE_TRIGGER } })
+                        }
+
+                        if !s.capture_error.is_empty() && s.capture_target == CAPTURE_TRIGGER {
+                            draw_status_dot(mut v, "hk_err", s.capture_error, ink_amber, v.style(ui.Style { color: .Some(ink_amber), font: ui.Font.sized(11.5, ui.FACE_MEDIUM) }))
+                        } else {
+                            let warn = keybind_soft_warning(s.cfg.hotkey, s.cfg.hotkey_mode)
+                            if !warn.is_empty() {
+                                draw_status_dot(mut v, "hk_wrn", warn, ink_amber, v.style(ui.Style { color: .Some(ink_amber), font: ui.Font.sized(11.5, ui.FACE_REGULAR) }))
+                            }
+                        }
+
+                        if keybind_is_single_mod(s.cfg.hotkey) {
+                            v.rect("hk_d0", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+                            v.row("hk_r2", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("hkr2_h", "Which ${format_key_token(s.cfg.hotkey.key, std.os.target_os())} key", st_row_t)
+                                let cur_side = keybind_side_code(s.cfg.hotkey)
+                                v.row("side_seg", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: st_seg_well }) { mut v =>
+                                    draw_seg_item(mut v, "sd_e", "Either", cur_side == SIDE_EITHER, Msg.SetKeySide { side: SIDE_EITHER })
+                                    draw_seg_item(mut v, "sd_l", "Left", cur_side == SIDE_LEFT, Msg.SetKeySide { side: SIDE_LEFT })
+                                    draw_seg_item(mut v, "sd_r", "Right", cur_side == SIDE_RIGHT, Msg.SetKeySide { side: SIDE_RIGHT })
+                                }
+                            }
+                        }
+
+                        v.rect("hk_d1", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+                        v.row("hk_r3", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.col("hkr3_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("hkr3_h", "Activation Mode", st_row_t)
+                                let msub = if s.cfg.hotkey_mode == MODE_HOLD {
+                                    "Hold to speak; mid-word snap finishes immediately."
+                                } else if s.cfg.hotkey_mode == MODE_TAP {
+                                    "Press once to listen hands-free; press again to finish."
+                                } else if s.cfg.hotkey_mode == MODE_DOUBLE_TAP {
+                                    "Double-tap quickly to listen hands-free."
+                                } else {
+                                    "Hold to speak, or double-tap for hands-free."
+                                }
+                                v.text("hkr3_s", msub, st_row_s)
+                            }
+                            v.row("mode_seg", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: st_seg_well }) { mut v =>
+                                draw_seg_item(mut v, "md_h", "Hold", s.cfg.hotkey_mode == MODE_HOLD, Msg.SetHotkeyMode { mode: MODE_HOLD })
+                                draw_seg_item(mut v, "md_t", "Tap", s.cfg.hotkey_mode == MODE_TAP, Msg.SetHotkeyMode { mode: MODE_TAP })
+                                draw_seg_item(mut v, "md_h2", "Hold / 2x", s.cfg.hotkey_mode == MODE_HOLD_OR_2X, Msg.SetHotkeyMode { mode: MODE_HOLD_OR_2X })
+                                draw_seg_item(mut v, "md_2", "2x Tap", s.cfg.hotkey_mode == MODE_DOUBLE_TAP, Msg.SetHotkeyMode { mode: MODE_DOUBLE_TAP })
+                            }
+                        }
+
+                        v.rect("hk_d2", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+                        let cap_can = s.capturing_key && s.capture_target == CAPTURE_CANCEL
+                        v.row("hk_r4", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.col("hkr4_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("hkr4_h", "Cancel Active Summon", st_row_t)
+                                v.text("hkr4_s", "Swallowed cleanly so it never dismisses the app behind it.", st_row_s)
+                            }
+                            v.row("hkr4_r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                if s.cfg.cancel_key.key != "Escape" {
+                                    v.button_styled("cn_rst", "Reset", st_link, Msg.ResetCancelKey)
+                                }
+                                let clbl = if cap_can { "Press key..." } else { format_keybind(s.cfg.cancel_key) }
+                                let st_cn = v.style(ui.Style {
+                                    bg: .Some(if cap_can { accent.with_alpha(0.20) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.06) })
+                                    border: .Some(if cap_can { accent } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.16) })
+                                    border_w: 0.8
+                                    corners: .Squircle
+                                    radius: 7.0
+                                    pad: ui.Insets.xy(11.0, 5.0)
+                                    color: .Some(ink_white)
+                                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                                })
+                                v.button_styled("cn_cap", clbl, st_cn, if cap_can { Msg.CancelCapture } else { Msg.StartCapture { target: CAPTURE_CANCEL } })
+                            }
+                        }
+                    }
+
+                    v.text("tr_eb2", "MICROPHONE", st_eyebrow)
+                    let st_mic = glass_card_style(mut v, 16.0, 14.0)
+                    v.col("mic_card", ui.Box { w: .Fill, h: .Hug, gap: 13.0, style: st_mic }) { mut v =>
+                        v.row("mc_r1", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.col("mcr1_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("mcr1_h", "Input Source", st_row_t)
+                                v.text("mcr1_s", "Auto routes to Built-in or USB so AirPods keep stereo.", st_row_s)
+                            }
+                            v.row("in_seg", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: st_seg_well }) { mut v =>
+                                draw_seg_item(mut v, "in_a", "Auto", s.cfg.audio_input_mode == AUDIO_INPUT_AUTO, Msg.SetAudioMode { mode: AUDIO_INPUT_AUTO })
+                                draw_seg_item(mut v, "in_d", "System Default", s.cfg.audio_input_mode == AUDIO_INPUT_DEFAULT, Msg.SetAudioMode { mode: AUDIO_INPUT_DEFAULT })
+                            }
+                        }
+
+                        if !s.audio_devices.is_empty() {
+                            v.row("mc_devs", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                let dlim: u64 = if s.audio_devices.len() > 4u64 { 4u64 } else { s.audio_devices.len() }
+                                for i in 0u64..dlim {
+                                    let d = s.audio_devices[i]
+                                    let sel = s.cfg.audio_input_mode == AUDIO_INPUT_DEVICE && s.cfg.audio_device_uid == d.uid
+                                    let tag = transport_name(d.transport)
+                                    let st_dv = v.style(ui.Style {
+                                        bg: .Some(if sel { accent.with_alpha(0.20) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.05) })
+                                        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
+                                        border: .Some(if sel { accent.with_alpha(0.75) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.12) })
+                                        border_w: 0.75
+                                        corners: .Rounded
+                                        radius: 7.0
+                                        pad: ui.Insets.xy(10.0, 5.0)
+                                        color: .Some(if sel { ink_white } else { ink_sub })
+                                        font: ui.Font.sized(11.5, if sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                                    })
+                                    v.button_styled("mdv_$i", "${d.name} · $tag", st_dv, Msg.SelectAudioDevice { ix: i.to_i32() })
+                                }
+                            }
+                        }
+
+                        v.rect("mc_d1", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+                        v.row("mc_r2", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.col("mcr2_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("mcr2_h", "Standby Policy", st_row_t)
+                                v.text("mcr2_s", "Smart keeps wired mics warm and opens Bluetooth only on trigger.", st_row_s)
+                            }
+                            v.row("wm_seg", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: st_seg_well }) { mut v =>
+                                draw_seg_item(mut v, "wm_s", "Smart", s.cfg.audio_warm_policy == WARM_SMART, Msg.SetWarmPolicy { policy: WARM_SMART })
+                                draw_seg_item(mut v, "wm_o", "On-Demand", s.cfg.audio_warm_policy == WARM_ON_DEMAND, Msg.SetWarmPolicy { policy: WARM_ON_DEMAND })
+                                draw_seg_item(mut v, "wm_a", "Always Warm", s.cfg.audio_warm_policy == WARM_ALWAYS, Msg.SetWarmPolicy { policy: WARM_ALWAYS })
+                            }
+                        }
+
+                        v.rect("mc_d2", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+                        v.row("mc_stat", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                            draw_icon_tile(mut v, "mcs_ic", "mic.fill", if s.audio_running { ink_green } else { ink_blue })
+                            v.text("mcs_t", s.audio_status, st_row_s)
+                        }
+                    }
+                }
+            } else if s.active_tab == .Appearance {
+                // =============================================================
+                // TAB 3: APPEARANCE (HUD Pos/Rim/Glow + Live Menu Bar Preview)
+                // =============================================================
+                v.col("ap_hdr", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("ap_t", "Appearance", st_page_title)
+                    v.text("ap_s", "Liquid Glass HUD optics and menu bar status instrument.", st_page_sub)
+                }
+
+                v.scroll("apr_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+                    v.text("ap_eb1", "FLOATING HUD", st_eyebrow)
+                    let st_hud = glass_card_style(mut v, 15.0, 12.0)
+                    v.col("hud_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: st_hud }) { mut v =>
+                        v.row("hd_r1", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.col("hdr1_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("hdr1_h", "Position", st_row_t)
+                                v.text("hdr1_s", "Choose where the glass pill floats, or hide it completely.", st_row_s)
+                            }
+                            v.row("hdr1_r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                                if s.cfg.hud_pos != HUD_POS_NONE {
+                                    draw_ghost_btn(mut v, "hd_prv", "play.fill", "Preview", Msg.PreviewHud)
+                                }
+                                v.row("pos_seg", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: st_seg_well }) { mut v =>
+                                    draw_seg_item(mut v, "hp_t", "Top", s.cfg.hud_pos == HUD_POS_TOP, Msg.SetHudPos { pos: HUD_POS_TOP })
+                                    draw_seg_item(mut v, "hp_b", "Bottom", s.cfg.hud_pos == HUD_POS_BOTTOM, Msg.SetHudPos { pos: HUD_POS_BOTTOM })
+                                    draw_seg_item(mut v, "hp_n", "None", s.cfg.hud_pos == HUD_POS_NONE, Msg.SetHudPos { pos: HUD_POS_NONE })
+                                }
+                            }
+                        }
+
+                        if s.cfg.hud_pos == HUD_POS_NONE {
+                            v.rect("hd_dn", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+                            draw_status_dot(mut v, "hd_off", "Headless mode active. Summon switches apps silently with zero overlay.", ink_sub, st_row_s)
+                        } else {
+                            v.rect("hd_d1", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+                            v.col("hd_rim_c", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }) { mut v =>
+                                v.text("hdr2_h", "Rim Style", st_row_t)
+                                v.row("rim_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                    draw_rim_chip(mut v, "rm_sg", "Sanguine", s.cfg.rim_mat == RIM_SANGUINE, (0.92, 0.22, 0.29), RIM_SANGUINE)
+                                    draw_rim_chip(mut v, "rm_pr", "Pearl", s.cfg.rim_mat == RIM_PEARL, (0.86, 0.90, 0.96), RIM_PEARL)
+                                    draw_rim_chip(mut v, "rm_pm", "Prism", s.cfg.rim_mat == RIM_PRISM, (0.48, 0.70, 1.00), RIM_PRISM)
+                                    draw_rim_chip(mut v, "rm_so", "Solar", s.cfg.rim_mat == RIM_SOLAR, (0.96, 0.61, 0.16), RIM_SOLAR)
+                                    draw_rim_chip(mut v, "rm_au", "Aurora", s.cfg.rim_mat == RIM_AURORA, (0.16, 0.88, 0.64), RIM_AURORA)
+                                    draw_rim_chip(mut v, "rm_co", "Cobalt", s.cfg.rim_mat == RIM_COBALT, (0.23, 0.55, 1.00), RIM_COBALT)
+                                    draw_rim_chip(mut v, "rm_cu", "Custom", s.cfg.rim_mat == RIM_CUSTOM, (s.cfg.custom_r, s.cfg.custom_g, s.cfg.custom_b), RIM_CUSTOM)
+                                }
+                                if s.cfg.rim_mat == RIM_CUSTOM {
+                                    v.row("sw_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                        v.text("sw_l", "Tint", st_row_s)
+                                        for i in 0i32..10i32 {
+                                            let (sr, sg, sb) = swatch_rgb(i)
+                                            let act = color_eq(s.cfg.custom_r, s.cfg.custom_g, s.cfg.custom_b, sr, sg, sb)
+                                            let st_sw = v.style(ui.Style {
+                                                bg: .Some(ui.Color.srgb(u8_of(sr), u8_of(sg), u8_of(sb), 1.0))
+                                                border: .Some(if act { ink_white } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.22) })
+                                                border_w: if act { 2.0 } else { 0.8 }
+                                                corners: .Circle
+                                                pad: ui.Insets.zero()
+                                            })
+                                            v.button_box("sw_$i", "", .Fixed(20.0), .Fixed(20.0), st_sw, Msg.SetCustomColor { ix: i })
+                                        }
+                                    }
+                                }
+                            }
+
+                            v.rect("hd_d2", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+                            v.row("hd_gl", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("hdg_h", "Glow Intensity", st_row_t)
+                                let gi = glow_index(s.cfg.glow_gain)
+                                v.row("gl_seg", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: st_seg_well }) { mut v =>
+                                    draw_seg_item(mut v, "gl_0", "Whisper", gi == 0i32, Msg.SetGlow { ix: 0i32 })
+                                    draw_seg_item(mut v, "gl_1", "Balanced", gi == 1i32, Msg.SetGlow { ix: 1i32 })
+                                    draw_seg_item(mut v, "gl_2", "Luminous", gi == 2i32, Msg.SetGlow { ix: 2i32 })
+                                    draw_seg_item(mut v, "gl_3", "Radiant", gi == 3i32, Msg.SetGlow { ix: 3i32 })
+                                }
+                            }
+                        }
+                    }
+
+                    v.text("ap_eb2", "MENU BAR ICON", st_eyebrow)
+                    let st_mb = glass_card_style(mut v, 15.0, 12.0)
+                    v.col("mb_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: st_mb }) { mut v =>
+                        let cur_live = live_menu_state(s)
+                        let shown_st = if s.menu_preview_state >= 0i32 { s.menu_preview_state } else { cur_live }
+                        let (rr, rg, rb) = menu_ring_rgb(s.cfg)
+                        let ring_c = ui.Color.srgb(u8_of(rr), u8_of(rg), u8_of(rb), 1.0)
+                        let el_s: u32 = if shown_st == MENU_TRACKING && s.active_focus.active_ms > 0u64 { (s.active_focus.active_ms / 1000u64).to_u32() } else { 1500u32 }
+
+                        // Simulated macOS menu bar strip
+                        let st_strip = v.style(ui.Style {
+                            bg: .Some(ui.Color.srgb(20u8, 22u8, 30u8, 0.72))
+                            border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.11))
+                            border_w: 0.75
+                            corners: .Squircle
+                            radius: 10.0
+                            pad: ui.Insets.xy(14.0, 7.0)
+                        })
+                        v.row("mb_strip", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .SpaceBetween, style: st_strip }) { mut v =>
+                            let lbl = if s.menu_preview_state >= 0i32 {
+                                "Previewing: ${menu_state_label(shown_st)}"
+                            } else {
+                                "Live · ${menu_state_label(cur_live)}"
+                            }
+                            v.text("mbs_l", lbl, st_row_s)
+                            v.row("mbs_r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                v.canvas_static("mb_live", ui.Size.new(22.0, 22.0)) { mut c =>
+                                    draw_menu_glyph(mut c, 22.0, shown_st, s.cfg.menu_show_ring, ring_c, accent, true, el_s)
+                                }
+                                if s.cfg.menu_show_timer && shown_st == MENU_TRACKING {
+                                    let tm = if el_s < 60u32 { "1m" } else { "${el_s / 60u32}m" }
+                                    v.text("mb_tm", tm, v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) }))
+                                }
+                                v.spacer("mb_sp", .Fixed(10.0), .Fixed(1.0))
+                                v.text("mb_clk", "Menu Bar", st_row_s)
+                            }
+                        }
+
+                        // Clickable 5-state legend
+                        v.row("mb_leg", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                            for st_i in 0i32..5i32 {
+                                let is_sel = shown_st == st_i
+                                let is_lv = cur_live == st_i
+                                let st_tile = v.style(ui.Style {
+                                    bg: .Some(if is_sel { ui.Color.srgb(255u8, 255u8, 255u8, 0.09) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.03) })
+                                    hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.07))
+                                    border: .Some(if is_sel { accent.with_alpha(0.55) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.07) })
+                                    border_w: 0.75
+                                    corners: .Squircle
+                                    radius: 9.0
+                                    pad: ui.Insets.xy(6.0, 8.0)
+                                })
+                                v.col("mbl_$st_i", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0, style: st_tile }) { mut v =>
+                                    v.on_click(Msg.PreviewMenuState { state: st_i })
+                                    v.canvas_static("mbc_$st_i", ui.Size.new(24.0, 24.0)) { mut c =>
+                                        draw_menu_glyph(mut c, 24.0, st_i, s.cfg.menu_show_ring, ring_c, accent, true, 1500u32)
+                                    }
+                                    v.text("mbt_$st_i", menu_state_label(st_i), v.style(ui.Style { color: .Some(if is_sel { ink_white } else { ink_sub }), font: ui.Font.sized(10.5, ui.FACE_MEDIUM) }))
+                                    v.rect("mbd_$st_i", ui.Box { w: .Fixed(4.0), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(if is_lv { ink_green } else { ui.Color.clear() }), corners: .Circle }) })
+                                }
+                            }
+                        }
+
+                        v.rect("mb_d1", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+                        v.row("mb_r1", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.col("mbr1_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("mbr1_h", "Active Timer Ring", st_row_t)
+                                v.text("mbr1_s", "Draws a subtle progress arc around the icon while timing.", st_row_s)
+                            }
+                            draw_glass_switch(mut v, "mb_rng", s.cfg.menu_show_ring, accent, Msg.ToggleMenuRing)
+                        }
+
+                        if s.cfg.menu_show_ring {
+                            v.rect("mb_d2", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+                            v.row("mb_r2", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("mbr2_h", "Ring Accent", st_row_t)
+                                v.row("mr_seg", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: st_seg_well }) { mut v =>
+                                    draw_seg_item(mut v, "mr_0", "Emerald", s.cfg.menu_ring_style == 0i32, Msg.SetMenuRingStyle { style: 0i32 })
+                                    draw_seg_item(mut v, "mr_1", "Rim Color", s.cfg.menu_ring_style == 1i32, Msg.SetMenuRingStyle { style: 1i32 })
+                                    draw_seg_item(mut v, "mr_2", "Mono", s.cfg.menu_ring_style == 2i32, Msg.SetMenuRingStyle { style: 2i32 })
+                                }
+                            }
+                        }
+
+                        v.rect("mb_d3", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+                        v.row("mb_r3", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.col("mbr3_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("mbr3_h", "Show Elapsed Timer", st_row_t)
+                                v.text("mbr3_s", "Display compact minutes beside the icon (e.g. 14m).", st_row_s)
+                            }
+                            draw_glass_switch(mut v, "mb_tmr", s.cfg.menu_show_timer, accent, Msg.ToggleMenuTimer)
+                        }
+                    }
+                }
+            } else {
+                // =============================================================
+                // TAB 4: SYSTEM (Behavior + Premium Permissions Card)
+                // =============================================================
+                v.col("sy_hdr", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("sy_t", "System", st_page_title)
+                    v.text("sy_s", "Startup, focus timer behavior, and macOS permissions.", st_page_sub)
+                }
+
+                v.scroll("sy_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+                    v.text("sy_eb1", "BEHAVIOR", st_eyebrow)
+                    let st_beh = glass_card_style(mut v, 16.0, 14.0)
+                    v.col("beh_card", ui.Box { w: .Fill, h: .Hug, gap: 13.0, style: st_beh }) { mut v =>
+                        v.row("bh_ll", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.col("bhl_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("bhl_h", "Launch at Login", st_row_t)
+                                v.text("bhl_s", "Start Summon quietly in the menu bar when you sign in.", st_row_s)
+                            }
+                            draw_glass_switch(mut v, "ll_sw", s.cfg.launch_at_login, accent, Msg.ToggleLaunchAtLogin)
+                        }
+
+                        v.rect("bh_d1", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+                        v.row("bh_fs", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.col("bhf_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("bhf_h", "Focus Timer Scope", st_row_t)
+                                v.text("bhf_s", "Stops automatically on app switch, lid close, sleep, lock, or idle.", st_row_s)
+                            }
+                            v.row("fs_seg", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: st_seg_well }) { mut v =>
+                                draw_seg_item(mut v, "fs_s", "Summoned", s.cfg.focus_scope == FOCUS_SCOPE_SUMMONED, Msg.SetFocusScope { scope: FOCUS_SCOPE_SUMMONED })
+                                draw_seg_item(mut v, "fs_a", "All Apps", s.cfg.focus_scope == FOCUS_SCOPE_ALL, Msg.SetFocusScope { scope: FOCUS_SCOPE_ALL })
+                                draw_seg_item(mut v, "fs_o", "Off", s.cfg.focus_scope == FOCUS_SCOPE_OFF, Msg.SetFocusScope { scope: FOCUS_SCOPE_OFF })
+                            }
+                        }
+
+                        if s.cfg.focus_scope != FOCUS_SCOPE_OFF {
+                            v.rect("bh_d2", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+                            v.row("bh_id", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("bhi_h", "Auto-Pause on Idle", st_row_t)
+                                v.row("id_seg", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: st_seg_well }) { mut v =>
+                                    draw_seg_item(mut v, "id_2", "2m", s.cfg.idle_timeout_sec == 120i32, Msg.SetIdleTimeout { sec: 120i32 })
+                                    draw_seg_item(mut v, "id_5", "5m", s.cfg.idle_timeout_sec == 300i32, Msg.SetIdleTimeout { sec: 300i32 })
+                                    draw_seg_item(mut v, "id_10", "10m", s.cfg.idle_timeout_sec == 600i32, Msg.SetIdleTimeout { sec: 600i32 })
+                                    draw_seg_item(mut v, "id_15", "15m", s.cfg.idle_timeout_sec == 900i32, Msg.SetIdleTimeout { sec: 900i32 })
+                                    draw_seg_item(mut v, "id_0", "Off", s.cfg.idle_timeout_sec == 0i32, Msg.SetIdleTimeout { sec: 0i32 })
+                                }
+                            }
+                        }
+                    }
+
+                    v.text("sy_eb2", "SYSTEM HEALTH & PERMISSIONS", st_eyebrow)
+                    let st_perm = glass_card_style(mut v, 16.0, 14.0)
+                    v.col("perm_card", ui.Box { w: .Fill, h: .Hug, gap: 13.0, style: st_perm }) { mut v =>
+                        // Row 1: Microphone
+                        v.row("pm_mic", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                            v.row("pmm_l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                                draw_icon_tile(mut v, "pmm_i", "mic.fill", if s.mic_auth { ink_green } else { ink_amber })
+                                v.col("pmm_c", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                    v.text("pmm_h", "Microphone", st_row_t)
+                                    v.text("pmm_s", "On-device audio capture · active only while triggered", st_row_s)
+                                }
+                            }
+                            if s.mic_auth {
+                                draw_status_dot(mut v, "pmm_ok", "Granted", ink_green, st_row_s)
+                            } else {
+                                v.button_styled("pmm_b", "Grant Access", st_btn_accent, Msg.AllowMic)
+                            }
+                        }
+
+                        v.rect("pm_d1", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+
+                        // Row 2: Accessibility
+                        v.row("pm_ax", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                            v.row("pma_l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                                draw_icon_tile(mut v, "pma_i", "hand.raised.fill", if s.ax_ok { ink_green } else { ink_amber })
+                                v.col("pma_c", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                    v.text("pma_h", "Accessibility", st_row_t)
+                                    v.text("pma_s", if s.secure_input { "Paused temporarily by macOS Secure Input" } else { "Global hotkey listener & instant window focus" }, st_row_s)
+                                }
+                            }
+                            if s.ax_ok {
+                                draw_status_dot(mut v, "pma_ok", "Granted", ink_green, st_row_s)
+                            } else {
+                                v.row("pma_r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                    draw_ghost_btn(mut v, "pma_rev", "folder", "Reveal", Msg.RevealApp)
+                                    v.button_styled("pma_b", "Open Settings", st_btn_accent, Msg.AllowAx)
+                                }
+                            }
+                        }
+
+                        v.rect("pm_d2", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_hdiv })
+
+                        // Row 3: Speech Engine
+                        v.row("pm_md", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                            v.row("pmd_l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                                let mc = if s.model_status == MODEL_READY { ink_green } else if s.model_status == MODEL_ERROR { accent } else { ink_amber }
+                                draw_icon_tile(mut v, "pmd_i", "waveform", mc)
+                                v.col("pmd_c", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                    v.text("pmd_h", "Streaming Speech Model", st_row_t)
+                                    let ms = if s.model_status == MODEL_READY {
+                                        "FastConformer EN · 80ms local inference · zero cloud"
+                                    } else if s.model_status == MODEL_ERROR {
+                                        if s.model_note.is_empty() { "Failed to load model" } else { s.model_note }
+                                    } else if s.model_status == MODEL_LOADING {
+                                        "Loading speech model into memory..."
+                                    } else {
+                                        "Downloading speech model (${s.model_progress}%)"
+                                    }
+                                    v.text("pmd_s", ms, st_row_s)
                                 }
                             }
                             if s.model_status == MODEL_READY {
-                                badge(mut v, "sp_e", "Model Ready", st_bdg_ok_bg, st_bdg_ok_tx)
+                                draw_status_dot(mut v, "pmd_ok", "Ready", ink_green, st_row_s)
                             } else if s.model_status == MODEL_ERROR {
-                                badge(mut v, "sp_e", "Model Error", st_bdg_wn_bg, st_bdg_wn_tx)
+                                draw_ghost_btn(mut v, "pmd_rt", "arrow.clockwise", "Retry", Msg.RetryModel)
                             } else {
-                                badge(mut v, "sp_e", "Model Loading", st_bdg_wn_bg, st_bdg_wn_tx)
+                                v.text("pmd_p", "${s.model_progress}%", st_tab_hi)
                             }
                         }
-                        v.button_styled("sys_setup", "Open Setup", st_chip, Msg.OpenSetup)
                     }
-                }
 
-                v.row("s_credit", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center }) { mut v =>
-                    v.text("cr_t", "Companion to Hex · HUD shader adapted from Hex (MIT)", st_muted)
+                    v.row("sy_ft", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("syf_l", "Companion to Hex · HUD shader adapted from Hex (MIT)", st_muted)
+                        draw_ghost_btn(mut v, "syf_r", "arrow.counterclockwise", "Run Guided Setup", Msg.OpenSetup)
+                    }
                 }
             }
         }
