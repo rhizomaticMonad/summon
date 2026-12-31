@@ -57,13 +57,14 @@ pub const MODEL_ERROR: i32       = -1i32
 pub const MODEL_MISSING: i32     = 0i32
 pub const MODEL_DOWNLOADING: i32 = 1i32
 pub const MODEL_READY: i32       = 2i32
+pub const MODEL_LOADING: i32     = 3i32
 
 // HUD positions
 pub const HUD_POS_TOP: i32    = 0i32
 pub const HUD_POS_BOTTOM: i32 = 1i32
 
 // Shared 96-byte @repr(C) spring state stepped at 240Hz by Blood
-@repr(C) @derive(Copy)
+@repr(C)
 pub struct HudSpring {
     pub pill_w: f32
     pub pill_w_vel: f32
@@ -116,7 +117,6 @@ pub extern service SmHost {
     fn perm_flags() -> i32 = "sm_host_perm_flags"
     fn request_mic() = "sm_host_request_mic"
     fn request_ax() = "sm_host_request_ax"
-    fn request_listen() = "sm_host_request_listen"
     fn reveal_app() = "sm_host_reveal_app"
     fn ensure_armed() = "sm_host_ensure_armed"
     fn set_dock_visible(visible: i32) = "sm_host_set_dock_visible"
@@ -125,6 +125,8 @@ pub extern service SmHost {
     fn set_status_text(msg: [u8]) = "sm_host_set_status_text"
     fn get_launch_at_login() -> i32 = "sm_host_get_launch_at_login"
     fn set_launch_at_login(enabled: i32) = "sm_host_set_launch_at_login"
+    fn set_warm_mic(enabled: i32) = "sm_host_set_warm_mic"
+    fn session_done(gen: u64) = "sm_host_session_done"
 
     // Configurable trigger hotkey & capture
     fn set_hotkey(kind: i32, keycode: i32, mods: u32, mode: i32) = "sm_host_set_hotkey"

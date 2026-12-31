@@ -72,4 +72,6 @@ https://github.com/microsoft/onnxruntime/blob/main/LICENSE
 
 ## Speech Model (Downloaded on Demand)
 
-No model weights are bundled inside Summon. On first launch, Summon downloads `sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8` from `k2-fsa/sherpa-onnx` releases into `~/.local/share/summon/model`. The upstream NVIDIA NeMo FastConformer model is distributed under the CC-BY-4.0 / Apache 2.0 terms noted in its upstream model card and the sherpa-onnx release archive.
+No model weights are bundled inside Summon. On first launch, Summon downloads `sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8` from `k2-fsa/sherpa-onnx` releases (verified by SHA-256) into `~/.local/share/summon/model`. The upstream NVIDIA NeMo FastConformer model is governed by the license terms listed in its upstream model card:
+
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models

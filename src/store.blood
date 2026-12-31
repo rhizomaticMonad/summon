@@ -13,8 +13,11 @@ pub struct Config {
     pub custom_b: f32 = 0.62
     pub glow_gain: f32 = 1.0
     pub hud_pos: i32 = HUD_POS_TOP
-    pub launch_at_login: bool = true
+    pub launch_at_login: bool = false
     pub did_complete_setup: bool = false
+    pub warm_mic: bool = true
+    pub ignored_apps: Vec<str> = []
+    pub custom_aliases: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -54,28 +57,57 @@ pub fn history_path(data_dir: str) -> str {
     "$data_dir/history.jsonl"
 }
 
+pub const MAX_HISTORY_ENTRIES: u64 = 1000u64
+
+pub fn append_history_capped(mut entries: Vec<HistoryEntry>, move entry: HistoryEntry) {
+    entries.push(move entry)
+    if entries.len() > MAX_HISTORY_ENTRIES {
+        let drop = entries.len() - MAX_HISTORY_ENTRIES
+        let trimmed: Vec<HistoryEntry> = []
+        for i in drop..entries.len() {
+            trimmed.push(entries[i].clone())
+        }
+        entries = move trimmed
+    }
+}
+
+priv fn write_text_atomic(path: str, text: str) -> str needs { std.sys.Fs } {
+    let tmp = "$path.tmp"
+    try {
+        std.sys.write_text(tmp, text)?
+        std.sys.Fs.rename(tmp, path)?
+        ""
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.remove(tmp) catch { std.sys.IoError { .. } => { return "io write failed: $path" } }
+            "io write failed: $path"
+        }
+    }
+}
+
 pub fn load_config(data_dir: str) -> Config needs { std.sys.Fs } {
     if data_dir.is_empty() { return default_config() }
     let p = config_path(data_dir)
     try {
         if !std.sys.Fs.exists(p)? { return default_config() }
         let text = std.sys.Fs.read_text(p)?
-        let cfg = std.json.decode<Config>(text)?
-        return cfg
+        return std.json.decode<Config>(text)?
     } catch {
-        _ => { return default_config() }
+        std.sys.IoError { .. } => default_config()
+        Malformed { .. } => default_config()
+        std.json.Bad { .. } => default_config()
     }
 }
 
-pub fn save_config(data_dir: str, cfg: Config) needs { std.sys.Fs } {
-    if data_dir.is_empty() { return }
+pub fn save_config(data_dir: str, cfg: Config) -> str needs { std.sys.Fs } {
+    if data_dir.is_empty() { return "" }
     try {
         std.sys.Fs.make_dir_all(data_dir)?
-        let text = std.json.encode<Config>(cfg)
-        std.sys.write_text(config_path(data_dir), text)?
     } catch {
-        _ => {}
+        std.sys.IoError { .. } => { return "could not create data dir" }
     }
+    let text = std.json.encode<Config>(cfg)
+    write_text_atomic(config_path(data_dir), text)
 }
 
 pub fn load_history(data_dir: str) -> Vec<HistoryEntry> needs { std.sys.Fs } {
@@ -90,21 +122,21 @@ pub fn load_history(data_dir: str) -> Vec<HistoryEntry> needs { std.sys.Fs } {
             if clean.is_empty() { continue }
             try {
                 let entry = std.json.decode<HistoryEntry>(clean)?
-                out.push(entry)
+                append_history_capped(mut out, move entry)
             } catch {
-                _ => {}
+                std.json.Bad { .. } => { continue }
             }
         }
     } catch {
-        _ => {}
+        std.sys.IoError { .. } => { return out }
+        Malformed { .. } => { return out }
     }
     out
 }
 
-pub fn save_history(data_dir: str, entries: Vec<HistoryEntry>) needs { std.sys.Fs } {
-    if data_dir.is_empty() { return }
-    // Keep at most the most recent 1000 entries on disk.
-    let start: u64 = if entries.len() > 1000u64 { entries.len() - 1000u64 } else { 0u64 }
+pub fn save_history(data_dir: str, entries: Vec<HistoryEntry>) -> str needs { std.sys.Fs } {
+    if data_dir.is_empty() { return "" }
+    let start: u64 = if entries.len() > MAX_HISTORY_ENTRIES { entries.len() - MAX_HISTORY_ENTRIES } else { 0u64 }
     let buf: str = ""
     for i in start..entries.len() {
         buf.push(std.json.encode<HistoryEntry>(entries[i]))
@@ -112,26 +144,27 @@ pub fn save_history(data_dir: str, entries: Vec<HistoryEntry>) needs { std.sys.F
     }
     try {
         std.sys.Fs.make_dir_all(data_dir)?
-        std.sys.write_text(history_path(data_dir), buf)?
     } catch {
-        _ => {}
+        std.sys.IoError { .. } => { return "could not create data dir" }
     }
+    write_text_atomic(history_path(data_dir), buf)
 }
 
-pub fn clear_history_file(data_dir: str) needs { std.sys.Fs } {
-    if data_dir.is_empty() { return }
+pub fn clear_history_file(data_dir: str) -> str needs { std.sys.Fs } {
+    if data_dir.is_empty() { return "" }
     try {
         std.sys.Fs.make_dir_all(data_dir)?
-        std.sys.write_text(history_path(data_dir), "")?
     } catch {
-        _ => {}
+        std.sys.IoError { .. } => { return "could not create data dir" }
     }
+    write_text_atomic(history_path(data_dir), "")
 }
 
 pub fn compute_stats(entries: Vec<HistoryEntry>) -> HistorySummary {
     let total = entries.len()
     let midword_total: u64 = 0u64
     let sum_ms: u64 = 0u64
+    let timed_count: u64 = 0u64
     let fastest_ms: u64 = 0u64
     let apps: Vec<AppStat> = []
 
@@ -139,18 +172,19 @@ pub fn compute_stats(entries: Vec<HistoryEntry>) -> HistorySummary {
         if e.midword { midword_total += 1u64 }
         if e.elapsed_ms > 0u64 {
             sum_ms += e.elapsed_ms
+            timed_count += 1u64
             if fastest_ms == 0u64 || e.elapsed_ms < fastest_ms {
                 fastest_ms = e.elapsed_ms
             }
         }
-        let found = false
-        for i in 0u64..apps.len() {
+        let found = for i in 0u64..apps.len() {
             if apps[i].app == e.app {
                 apps[i].count += 1u64
                 if e.midword { apps[i].midword_count += 1u64 }
-                found = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !found && !e.app.is_empty() {
             apps.push(AppStat {
@@ -179,7 +213,7 @@ pub fn compute_stats(entries: Vec<HistoryEntry>) -> HistorySummary {
         }
     }
 
-    let avg_ms: u64 = if total > 0u64 { sum_ms / total } else { 0u64 }
+    let avg_ms: u64 = if timed_count > 0u64 { sum_ms / timed_count } else { 0u64 }
     let top_n: u64 = if apps.len() > 6u64 { 6u64 } else { apps.len() }
     let top_apps: Vec<AppStat> = []
     for k in 0u64..top_n {
@@ -271,4 +305,26 @@ test "compute_stats ranks top apps and computes midword rate" {
     assert st.top_apps[0].count == 2u64
     assert format_age(200u64, 140u64) == "1m ago"
     assert format_age(105u64, 100u64) == "just now"
+}
+
+test "compute_stats ignores zero-ms entries in avg_ms" {
+    let entries: Vec<HistoryEntry> = [
+        HistoryEntry { ts_sec: 1u64, app: "Safari", elapsed_ms: 0u64 }
+        HistoryEntry { ts_sec: 2u64, app: "Safari", elapsed_ms: 300u64 }
+        HistoryEntry { ts_sec: 3u64, app: "Notes", elapsed_ms: 500u64 }
+    ]
+    let st = compute_stats(entries)
+    assert st.total == 3u64
+    assert st.avg_ms == 400u64
+    assert st.fastest_ms == 300u64
+}
+
+test "append_history_capped keeps most recent 1000 entries" {
+    let entries: Vec<HistoryEntry> = []
+    for i in 0u64..1005u64 {
+        append_history_capped(mut entries, HistoryEntry { ts_sec: i, app: "App$i" })
+    }
+    assert entries.len() == MAX_HISTORY_ENTRIES
+    assert entries[0].ts_sec == 5u64
+    assert entries[999].ts_sec == 1004u64
 }

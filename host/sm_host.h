@@ -78,6 +78,7 @@ enum {
     SM_MODEL_MISSING     = 0,
     SM_MODEL_DOWNLOADING = 1,
     SM_MODEL_READY       = 2,
+    SM_MODEL_LOADING     = 3,
 };
 
 // Shared @repr(C) spring state stepped by Blood at 240Hz (96 bytes exact)
@@ -139,7 +140,6 @@ int32_t  sm_host_data_dir(uint8_t *out, size_t cap);
 int32_t  sm_host_perm_flags(void);
 void     sm_host_request_mic(void);
 void     sm_host_request_ax(void);
-void     sm_host_request_listen(void);
 void     sm_host_reveal_app(void);
 void     sm_host_ensure_armed(void);
 void     sm_host_set_dock_visible(int32_t visible);
@@ -148,6 +148,8 @@ void     sm_host_set_status_ready(int32_t ready);
 void     sm_host_set_status_text(const uint8_t *msg, size_t len);
 int32_t  sm_host_get_launch_at_login(void);
 void     sm_host_set_launch_at_login(int32_t enabled);
+void     sm_host_set_warm_mic(int32_t enabled);
+void     sm_host_session_done(uint64_t gen);
 
 // ---- Configurable trigger hotkey & capture ----
 void     sm_host_set_hotkey(int32_t kind, int32_t keycode, uint32_t mods, int32_t mode);

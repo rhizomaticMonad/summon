@@ -11,10 +11,10 @@ priv fn str_bytes(s: str) -> Vec<u8> {
 
 priv fn stdout_str(s: str) needs { std.sys.Stdio } {
     let b = std.bytes.of_str(s)
-    try {
-        std.sys.Stdio.write_out(b.items.view_of())?
-    } catch {
-        std.sys.IoError { .. } => {}
+    std.sys.Stdio.write_out(b.items.view_of()) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stdout write failed")
+        }
     }
 }
 
@@ -33,15 +33,17 @@ priv fn get_data_dir() -> str needs { SmHost } {
 
 priv fn apply_config_to_host(cfg: Config) needs { SmHost } {
     SmHost.set_hotkey(cfg.hotkey_kind, cfg.hotkey_keycode, cfg.hotkey_mods, cfg.hotkey_mode)
+    SmHost.set_warm_mic(if cfg.warm_mic { 1i32 } else { 0i32 })
     SmHost.hud_set_style(cfg.rim_mat, cfg.custom_r, cfg.custom_g, cfg.custom_b, cfg.glow_gain, cfg.hud_pos)
-    let st = if cfg.did_complete_setup { "Ready · ${format_hotkey_full(cfg)}" } else { format_hotkey_full(cfg) }
-    let b = str_bytes(st)
-    SmHost.set_status_text(b.items.view_of())
 }
 
-priv fn persist_cfg(s: AppState) needs { SmHost, std.sys.Fs } {
-    save_config(s.data_dir, s.cfg)
+priv fn persist_cfg(mut s: AppState) needs { SmHost, std.sys.Fs } {
+    let err = save_config(s.data_dir, s.cfg)
+    if !err.is_empty() {
+        log_line("save_config_err: $err")
+    }
     apply_config_to_host(s.cfg)
+    sync_perms(mut s)
 }
 
 priv fn refresh_targets(mut s: AppState) needs { SmHost } {
@@ -49,7 +51,7 @@ priv fn refresh_targets(mut s: AppState) needs { SmHost } {
     let n = SmHost.scan_targets(mut buf.items.slice_mut(0u64, buf.len()))
     if n <= 0i32 { return }
     let tsv = buf_to_str(buf, n)
-    let (apps, wins) = parse_targets_tsv(tsv)
+    let (apps, wins) = parse_targets_tsv_with_config(tsv, s.cfg.ignored_apps, s.cfg.custom_aliases)
     s.apps = move apps
     s.windows = move wins
 }
@@ -68,12 +70,14 @@ priv fn sync_perms(mut s: AppState) needs { SmHost } {
     s.model_progress = SmHost.model_progress()
     s.now_sec = SmHost.unix_sec()
 
-    let ready = s.mic_auth && s.ax_ok && s.audio_running && s.tap_running
+    let ready = s.mic_auth && s.ax_ok && s.tap_running && (s.audio_running || !s.cfg.warm_mic)
     SmHost.set_status_ready(if ready { 1i32 } else { 0i32 })
     let st_txt = if ready {
         "Ready · ${format_hotkey_full(s.cfg)}"
     } else if s.model_status == MODEL_DOWNLOADING {
         "Downloading model (${s.model_progress}%)"
+    } else if s.model_status == MODEL_LOADING {
+        "Loading speech model..."
     } else {
         "Setup Needed"
     }
@@ -106,10 +110,11 @@ priv fn sync_perms(mut s: AppState) needs { SmHost } {
     }
 }
 
-priv fn fire_snap(mut s: AppState, cand: Candidate, spoken: str, reason: str, midword: bool, elapsed_ms: u64) needs { SmHost, std.sys.Fs } {
+priv fn fire_snap(mut s: AppState, ev_gen: u64, cand: Candidate, spoken: str, reason: str, midword: bool, elapsed_ms: u64) needs { SmHost, std.sys.Fs } {
     s.session_snapped = true
     s.session_active = false
     s.is_listening = false
+    SmHost.session_done(ev_gen)
 
     let path_b = str_bytes(cand.path)
     SmHost.activate_target(cand.kind, cand.pid, cand.win_idx, path_b.items.view_of())
@@ -139,9 +144,12 @@ priv fn fire_snap(mut s: AppState, cand: Candidate, spoken: str, reason: str, mi
         midword
         elapsed_ms
     }
-    s.history.push(entry)
+    append_history_capped(mut s.history, move entry)
     s.stats = compute_stats(s.history)
-    save_history(s.data_dir, s.history)
+    let err = save_history(s.data_dir, s.history)
+    if !err.is_empty() {
+        log_line("save_history_err: $err")
+    }
 
     s.last_event = "Summoned $title"
     s.last_snapped = true
@@ -202,7 +210,7 @@ priv fn drain_host_events(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { SmHos
                     SmHost.asr_cancel(ev_gen)
                     let now = SmHost.now_ms()
                     let elapsed = if now >= s.session_start_ms { now - s.session_start_ms } else { 0u64 }
-                    fire_snap(mut s, cand, text, "$reason partial=\"$text\" dec_x10=$dec_ms_x10", true, elapsed)
+                    fire_snap(mut s, ev_gen, cand, text, "$reason partial=\"$text\" dec_x10=$dec_ms_x10", true, elapsed)
                 }
                 .Candidates { prefix, top } => {
                     let sec = ""
@@ -233,7 +241,7 @@ priv fn drain_host_events(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { SmHos
             let elapsed = if now >= s.session_start_ms { now - s.session_start_ms } else { 0u64 }
             match evaluate_final(text, s.apps, s.windows) {
                 .Some(cand) => {
-                    fire_snap(mut s, cand, text, "release_fallback:$text", false, elapsed)
+                    fire_snap(mut s, ev_gen, cand, text, "release_fallback:$text", false, elapsed)
                 }
                 .None => {
                     let clean = text.trim()
@@ -279,8 +287,7 @@ priv fn drain_host_events(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { SmHos
                 s.cfg.hotkey_keycode = kc
                 s.cfg.hotkey_mods = ev_gen.to_u32()
                 s.cfg.hotkey_label = text.clone()
-                persist_cfg(s)
-                sync_perms(mut s)
+                persist_cfg(mut s)
                 log_line("hotkey_captured label=\"$text\"")
             }
         } else if ev_kind == EV_TARGETS_CHANGED {
@@ -392,7 +399,7 @@ pub fn main() -> u8 {
                 expected = args[i + 1u64].clone()
                 i += 2u64
             } else if args[i] == "--version" {
-                stdout_str("summon 0.2.0\n")
+                stdout_str("summon 0.3.0\n")
                 return 0u8
             } else {
                 i += 1u64
@@ -439,8 +446,8 @@ pub fn main() -> u8 {
                         "Summon",
                         ui.app.WindowSpec {
                             kind: .Standard {
-                                initial_size: ui.Size.new(760.0, 580.0)
-                                min: .Some(ui.Size.new(720.0, 540.0))
+                                initial_size: ui.Size.new(760.0, 620.0)
+                                min: .Some(ui.Size.new(720.0, 580.0))
                                 close: .Ask
                                 visible: s.show_window
                             }
@@ -470,31 +477,33 @@ pub fn main() -> u8 {
                                 s.capturing_key = false
                                 SmHost.cancel_key_capture()
                             }
+                            s.confirm_clear = false
                             s.show_window = false
                             SmHost.set_dock_visible(0i32)
                             log_line("window_closed")
                         }
                         .SwitchHistory => {
                             s.active_tab = .History
+                            s.confirm_clear = false
                             s.now_sec = SmHost.unix_sec()
                         }
                         .SwitchSettings => {
                             s.active_tab = .Settings
+                            s.confirm_clear = false
                         }
                         .OpenSetup => {
                             s.onboarding_mode = true
                         }
                         .FinishSetup => {
                             s.cfg.did_complete_setup = true
-                            persist_cfg(s)
                             s.onboarding_mode = false
+                            persist_cfg(mut s)
                             if s.mic_auth && s.ax_ok && s.model_status == MODEL_READY {
                                 s.show_window = false
                                 SmHost.set_dock_visible(0i32)
                             } else {
                                 s.active_tab = .History
                             }
-                            sync_perms(mut s)
                         }
                         .AllowMic => { SmHost.request_mic() }
                         .AllowAx => { SmHost.request_ax() }
@@ -502,19 +511,25 @@ pub fn main() -> u8 {
                         .RetryModel => { SmHost.start_model_download() }
                         .PreviewHud => { SmHost.hud_preview() }
                         .ClearHistory => {
-                            s.history = []
-                            s.stats = compute_stats(s.history)
-                            clear_history_file(s.data_dir)
+                            if !s.confirm_clear {
+                                s.confirm_clear = true
+                            } else {
+                                s.confirm_clear = false
+                                s.history = []
+                                s.stats = compute_stats(s.history)
+                                let err = clear_history_file(s.data_dir)
+                                if !err.is_empty() {
+                                    log_line("clear_history_err: $err")
+                                }
+                            }
                         }
                         .SetModeHold => {
                             s.cfg.hotkey_mode = MODE_HOLD
-                            persist_cfg(s)
-                            sync_perms(mut s)
+                            persist_cfg(mut s)
                         }
                         .SetModeDoubleTap => {
                             s.cfg.hotkey_mode = MODE_DOUBLE_TAP
-                            persist_cfg(s)
-                            sync_perms(mut s)
+                            persist_cfg(mut s)
                         }
                         .SetHotkeyKind { kind } => {
                             if s.capturing_key {
@@ -525,8 +540,7 @@ pub fn main() -> u8 {
                             s.cfg.hotkey_keycode = -1i32
                             s.cfg.hotkey_mods = 0u32
                             s.cfg.hotkey_label = ""
-                            persist_cfg(s)
-                            sync_perms(mut s)
+                            persist_cfg(mut s)
                         }
                         .ToggleCapture => {
                             if s.capturing_key {
@@ -539,12 +553,12 @@ pub fn main() -> u8 {
                         }
                         .SetHudPos { pos } => {
                             s.cfg.hud_pos = pos
-                            persist_cfg(s)
+                            persist_cfg(mut s)
                             SmHost.hud_preview()
                         }
                         .SetRim { mat } => {
                             s.cfg.rim_mat = mat
-                            persist_cfg(s)
+                            persist_cfg(mut s)
                             SmHost.hud_preview()
                         }
                         .SetCustomColor { ix } => {
@@ -553,19 +567,27 @@ pub fn main() -> u8 {
                             s.cfg.custom_r = cr
                             s.cfg.custom_g = cg
                             s.cfg.custom_b = cb
-                            persist_cfg(s)
+                            persist_cfg(mut s)
                             SmHost.hud_preview()
                         }
                         .SetGlow { ix } => {
                             s.cfg.glow_gain = glow_value(ix)
-                            persist_cfg(s)
+                            persist_cfg(mut s)
                             SmHost.hud_preview()
                         }
                         .ToggleLaunchAtLogin => {
                             let next = !s.cfg.launch_at_login
                             s.cfg.launch_at_login = next
                             SmHost.set_launch_at_login(if next { 1i32 } else { 0i32 })
-                            save_config(s.data_dir, s.cfg)
+                            let err = save_config(s.data_dir, s.cfg)
+                            if !err.is_empty() {
+                                log_line("save_config_err: $err")
+                            }
+                        }
+                        .ToggleWarmMic => {
+                            let next = !s.cfg.warm_mic
+                            s.cfg.warm_mic = next
+                            persist_cfg(mut s)
                         }
                     }
                 }

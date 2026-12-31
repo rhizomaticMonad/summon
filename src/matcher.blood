@@ -56,7 +56,7 @@ pub fn to_lower_ascii(s: str) -> str {
     for i in 0..s.len() {
         out.push_byte(lower_byte(s.byte(i)))
     }
-    out.to_str() catch { _ => s.clone() }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 pub fn compact(s: str) -> str {
@@ -65,7 +65,7 @@ pub fn compact(s: str) -> str {
         let b = lower_byte(s.byte(i))
         if is_ascii_alnum(b) { out.push_byte(b) }
     }
-    out.to_str() catch { _ => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn tokens(s: str) -> Vec<str> {
@@ -76,13 +76,13 @@ priv fn tokens(s: str) -> Vec<str> {
         if is_ascii_alnum(b) {
             cur.push_byte(b)
         } else if !cur.is_empty() {
-            let tok = cur.to_str() catch { _ => "" }
+            let tok = std.text.from_utf8_lossy(cur.view_of())
             if !tok.is_empty() { res.push(tok) }
             cur.clear()
         }
     }
     if !cur.is_empty() {
-        let tok = cur.to_str() catch { _ => "" }
+        let tok = std.text.from_utf8_lossy(cur.view_of())
         if !tok.is_empty() { res.push(tok) }
     }
     res
@@ -113,45 +113,44 @@ priv fn push_unique(mut ks: Vec<str>, k: str) {
     ks.push(k.clone())
 }
 
-priv fn is_ignored_app(lower: str) -> bool {
-    lower == "claude code url handler"
-        || lower == "karabiner-eventviewer"
-        || lower == "karabiner-virtualhiddevice-manager"
-        || lower == "cuadriver"
-        || lower == "middleclick"
+priv fn is_ignored_app(lower: str, ignored_apps: Vec<str>) -> bool {
+    for pat in ignored_apps {
+        if to_lower_ascii(pat.trim()) == lower {
+            return true
+        }
+    }
+    false
 }
 
-priv fn add_aliases(lower: str, mut ks: Vec<str>) {
+priv fn add_aliases(lower: str, mut ks: Vec<str>, custom_aliases: Vec<str>) {
     if lower == "google chrome" { push_unique(mut ks, "chrome"); push_unique(mut ks, "googlechrome") }
     else if lower == "microsoft word" { push_unique(mut ks, "word"); push_unique(mut ks, "msword") }
-    else if lower == "adobe photoshop 2027" { push_unique(mut ks, "photoshop") }
-    else if lower == "adobe after effects 2026" { push_unique(mut ks, "aftereffects") }
-    else if lower == "adobe premiere pro 2027" { push_unique(mut ks, "premiere"); push_unique(mut ks, "premierepro") }
-    else if lower == "adobe media encoder 2027" { push_unique(mut ks, "mediaencoder") }
-    else if lower == "adobe creative cloud" { push_unique(mut ks, "creativecloud") }
+    else if lower.starts_with("adobe photoshop") { push_unique(mut ks, "photoshop") }
+    else if lower.starts_with("adobe after effects") { push_unique(mut ks, "aftereffects") }
+    else if lower.starts_with("adobe premiere pro") { push_unique(mut ks, "premiere"); push_unique(mut ks, "premierepro") }
     else if lower == "system settings" { push_unique(mut ks, "settings"); push_unique(mut ks, "preferences"); push_unique(mut ks, "systempreferences") }
-    else if lower == "messages" { push_unique(mut ks, "imessage"); push_unique(mut ks, "messages") }
-    else if lower == "iphone mirroring" { push_unique(mut ks, "iphone"); push_unique(mut ks, "iphonemirroring") }
+    else if lower == "messages" { push_unique(mut ks, "imessage") }
     else if lower == "visual studio code" { push_unique(mut ks, "vscode"); push_unique(mut ks, "code") }
-    else if lower == "ghostty" { push_unique(mut ks, "ghostty"); push_unique(mut ks, "ghosty"); push_unique(mut ks, "ghosttea") }
-    else if lower == "tldraw office" { push_unique(mut ks, "tldraw"); push_unique(mut ks, "tldrawoffice") }
-    else if lower == "antigravity" { push_unique(mut ks, "antigravity"); push_unique(mut ks, "antigrav") }
-    else if lower == "opencode" { push_unique(mut ks, "opencode") }
-    else if lower == "voice memos" { push_unique(mut ks, "voicememos"); push_unique(mut ks, "voicememo") }
-    else if lower == "chatgpt" { push_unique(mut ks, "chatgpt") }
-    else if lower == "activity monitor" { push_unique(mut ks, "activitymonitor"); push_unique(mut ks, "activity") }
-    else if lower == "karabiner-elements" { push_unique(mut ks, "karabiner") }
-    else if lower == "grok build" { push_unique(mut ks, "grok"); push_unique(mut ks, "grokbuild") }
-    else if lower == "hermes agent" { push_unique(mut ks, "hermes"); push_unique(mut ks, "hermesagent") }
-    else if lower == "github desktop" { push_unique(mut ks, "githubdesktop"); push_unique(mut ks, "github") }
-    else if lower == "xcode" { push_unique(mut ks, "xcode") }
+    else if lower == "voice memos" { push_unique(mut ks, "voicememo") }
+    else if lower == "activity monitor" { push_unique(mut ks, "activity") }
+
+    for entry in custom_aliases {
+        let parts = entry.split("=")
+        if parts.len() == 2u64 {
+            let alias = compact(parts[0])
+            let target = to_lower_ascii(parts[1].trim())
+            if !alias.is_empty() && target == lower {
+                push_unique(mut ks, alias)
+            }
+        }
+    }
 }
 
-priv fn keys_for_app(name: str) -> Vec<str> {
+priv fn keys_for_app(name: str, custom_aliases: Vec<str>) -> Vec<str> {
     let lower = to_lower_ascii(name)
     let ks: Vec<str> = []
     push_unique(mut ks, compact(name))
-    add_aliases(lower, mut ks)
+    add_aliases(lower, mut ks, custom_aliases)
 
     let ws = tokens(name)
     if ws.len() > 1u64 && ws[0] == "adobe" {
@@ -177,6 +176,7 @@ priv fn is_stopword2(p: str) -> bool {
         || p == "we" || p == "ah" || p == "eh" || p == "er" || p == "ch" || p == "sh" || p == "th"
         || p == "wh" || p == "st" || p == "pr" || p == "tr" || p == "co" || p == "ca" || p == "ma"
         || p == "di" || p == "re" || p == "se"
+        || p == "im" || p == "ye" || p == "yo" || p == "am" || p == "en" || p == "la" || p == "sp"
 }
 
 priv fn strip_leading_verb(lower: str) -> str {
@@ -215,7 +215,7 @@ priv fn try_phonetic_map(p: str, from: str, to: str, mut out: Vec<str>) {
         let mapped = "${to}${p[from.len()..p.len()]}"
         push_unique(mut out, mapped)
     } else if from.starts_with(p) && p.len() >= 4u64 {
-        push_unique(mut out, to.clone())
+        push_unique(mut out, to)
     }
 }
 
@@ -231,16 +231,7 @@ priv fn expanded_prefixes(p: str) -> Vec<str> {
         try_phonetic_map(p, "gos", "ghos", mut out)
         try_phonetic_map(p, "saphar", "safar", mut out)
         try_phonetic_map(p, "sufar", "safar", mut out)
-        try_phonetic_map(p, "chrom", "chrome", mut out)
-        try_phonetic_map(p, "chatgp", "chatgpt", mut out)
-        try_phonetic_map(p, "openco", "opencode", mut out)
         try_phonetic_map(p, "opnco", "opencode", mut out)
-        try_phonetic_map(p, "discor", "discord", mut out)
-        try_phonetic_map(p, "spotif", "spotify", mut out)
-        try_phonetic_map(p, "voicem", "voicememo", mut out)
-        try_phonetic_map(p, "imessa", "imessage", mut out)
-        try_phonetic_map(p, "iph", "iphone", mut out)
-        try_phonetic_map(p, "vsco", "vscode", mut out)
     }
     out
 }
@@ -299,22 +290,30 @@ priv fn levenshtein(a: str, b: str) -> i64 {
     prev[bl]
 }
 
-pub fn parse_targets_tsv(tsv: str) -> (Vec<Candidate>, Vec<Candidate>) {
+priv fn parse_i32_or(s: str, fallback: i32) -> i32 {
+    let v = std.num.parse_i64(s) catch {
+        std.Malformed { .. } => return fallback
+        std.Overflow { .. } => return fallback
+    }
+    v.to_i32()
+}
+
+pub fn parse_targets_tsv_with_config(tsv: str, ignored_apps: Vec<str>, custom_aliases: Vec<str>) -> (Vec<Candidate>, Vec<Candidate>) {
     let apps: Vec<Candidate> = []
     let wins: Vec<Candidate> = []
     for line in tsv.lines() {
         if line.is_empty() { continue }
         let cols = line.split("\t")
         if cols.len() < 7u64 { continue }
-        let kind = (std.num.parse_i64(cols[0]) catch { _ => 2i64 }).to_i32()
-        let pid = (std.num.parse_i64(cols[1]) catch { _ => 0i64 }).to_i32()
-        let win_idx = (std.num.parse_i64(cols[2]) catch { _ => -1i64 }).to_i32()
+        let kind = parse_i32_or(cols[0], 2i32)
+        let pid = parse_i32_or(cols[1], 0i32)
+        let win_idx = parse_i32_or(cols[2], -1i32)
         let is_min = cols[3] == "1"
         let app_name = cols[4].clone()
         let title = cols[5].clone()
         let path = cols[6].clone()
         if app_name.is_empty() { continue }
-        if is_ignored_app(to_lower_ascii(app_name)) { continue }
+        if is_ignored_app(to_lower_ascii(app_name), ignored_apps) { continue }
 
         if kind == KIND_WINDOW {
             let tc = compact(title)
@@ -333,11 +332,17 @@ pub fn parse_targets_tsv(tsv: str) -> (Vec<Candidate>, Vec<Candidate>) {
                 app_name: app_name.clone()
                 title: ""
                 path
-                keys: keys_for_app(app_name)
+                keys: keys_for_app(app_name, custom_aliases)
             })
         }
     }
     (apps, wins)
+}
+
+pub fn parse_targets_tsv(tsv: str) -> (Vec<Candidate>, Vec<Candidate>) {
+    let empty_ig: Vec<str> = []
+    let empty_al: Vec<str> = []
+    parse_targets_tsv_with_config(tsv, empty_ig, empty_al)
 }
 
 pub fn evaluate_incremental(raw_text: str, apps: Vec<Candidate>, windows: Vec<Candidate>) -> Decision {
@@ -451,9 +456,17 @@ pub fn evaluate_incremental(raw_text: str, apps: Vec<Candidate>, windows: Vec<Ca
     .Candidates { prefix: p, top }
 }
 
+priv fn has_word_prefix(toks: Vec<str>, q: str) -> bool {
+    for t in toks {
+        if t.starts_with(q) { return true }
+    }
+    false
+}
+
 pub fn evaluate_final(raw_text: str, apps: Vec<Candidate>, windows: Vec<Candidate>) -> Option<Candidate> {
     let (cleaned, p) = normalize_input(raw_text, apps)
-    if p.is_empty() { return .None }
+    if p.len() < 2u64 { return .None }
+    let stop2 = p.len() == 2u64 && is_stopword2(p)
     let qtoks = tokens(cleaned)
     let prefixes = expanded_prefixes(p)
 
@@ -474,7 +487,7 @@ pub fn evaluate_final(raw_text: str, apps: Vec<Candidate>, windows: Vec<Candidat
             if exact {
                 let s = 1000i64 + (if is_run { 50i64 } else { 0i64 })
                 if s > score { score = s }
-            } else if pref_hit {
+            } else if pref_hit && !stop2 {
                 let extra: i64 = if k.len() > p.len() { (k.len() - p.len()).to_i64() } else { 0i64 }
                 let pen: i64 = if extra < 30i64 { extra } else { 30i64 }
                 let s = 850i64 + (if is_run { 50i64 } else { 0i64 }) - pen
@@ -502,13 +515,13 @@ pub fn evaluate_final(raw_text: str, apps: Vec<Candidate>, windows: Vec<Candidat
         if p == tc {
             score = 960i64
         } else if p.len() >= 3u64 && !qtoks.is_empty() {
-            let tl = to_lower_ascii(w.title)
-            let comb = "${to_lower_ascii(w.app_name)} $tl"
+            let ttoks = tokens(w.title)
+            let ctoks = tokens("${w.app_name} ${w.title}")
             let all_t = true
             let all_c = true
             for qt in qtoks {
-                if !tl.contains(qt) { all_t = false }
-                if !comb.contains(qt) { all_c = false }
+                if !has_word_prefix(ttoks, qt) { all_t = false }
+                if !has_word_prefix(ctoks, qt) { all_c = false }
             }
             if all_t {
                 score = 860i64 + (if w.is_min { 0i64 } else { 10i64 })
@@ -528,7 +541,8 @@ pub fn evaluate_final(raw_text: str, apps: Vec<Candidate>, windows: Vec<Candidat
 }
 
 priv fn mk_test_app(kind: i32, pid: i32, name: str) -> Candidate {
-    Candidate { kind, pid, win_idx: -1i32, is_min: false, app_name: name.clone(), title: "", path: "", keys: keys_for_app(name) }
+    let empty: Vec<str> = []
+    Candidate { kind, pid, win_idx: -1i32, is_min: false, app_name: name.clone(), title: "", path: "", keys: keys_for_app(name, empty) }
 }
 
 test "midword unique prefix and running tiebreak" {
@@ -591,4 +605,63 @@ test "release fallback and nomatch" {
         .None => assert true
         .Some(_) => assert false
     }
+}
+
+test "phonetic twin rival blocks ambiguous 2-char snap" {
+    let apps: Vec<Candidate> = [
+        mk_test_app(KIND_RUNNING_APP, 1i32, "Finder"),
+        mk_test_app(KIND_INSTALLED_APP, 0i32, "Photos"),
+    ]
+    let wins: Vec<Candidate> = []
+    assert has_phonetic_twin_rival(apps[0], "fi", apps) == false
+    let apps2: Vec<Candidate> = [
+        mk_test_app(KIND_RUNNING_APP, 1i32, "Catalog"),
+        mk_test_app(KIND_INSTALLED_APP, 0i32, "Kale"),
+    ]
+    assert has_phonetic_twin_rival(apps2[0], "ca", apps2)
+    assert !(evaluate_incremental("ca", apps2, wins) is .Snap { .. })
+}
+
+test "parse_targets_tsv respects ignored apps and custom aliases" {
+    let tsv = "0\t10\t-1\t0\tObsidian\t\t/Applications/Obsidian.app\n0\t11\t-1\t0\tHelper\t\t/Applications/Helper.app\n1\t10\t0\t0\tObsidian\tArchitecture Notes\t/Applications/Obsidian.app\n"
+    let ig: Vec<str> = ["helper"]
+    let al: Vec<str> = ["vault=Obsidian"]
+    let (apps, wins) = parse_targets_tsv_with_config(tsv, ig, al)
+    assert apps.len() == 1u64
+    assert apps[0].app_name == "Obsidian"
+    assert apps[0].keys.contains("vault")
+    assert wins.len() == 1u64
+    assert wins[0].title == "Architecture Notes"
+}
+
+test "strip_leading_verb and final stopwords and window word boundaries" {
+    assert strip_leading_verb("switch to obsidian") == "obsidian"
+    assert strip_leading_verb("open safari.") == "safari"
+    assert strip_leading_verb("notes") == "notes"
+
+    let apps: Vec<Candidate> = [
+        mk_test_app(KIND_RUNNING_APP, 1i32, "Notes"),
+        mk_test_app(KIND_RUNNING_APP, 2i32, "Safari"),
+    ]
+    let wins: Vec<Candidate> = [
+        Candidate { kind: KIND_WINDOW, pid: 2i32, win_idx: 0i32, is_min: false, app_name: "Safari", title: "Dashboard Overview", path: "", keys: ["dashboardoverview", "dashboard", "overview"] }
+    ]
+    // single char and 2-char stopword should not match non-exact
+    assert evaluate_final("n", apps, wins).is_none()
+    assert evaluate_final("no", apps, wins).is_none()
+    // "board" is inside "Dashboard" but not a word prefix -> must NOT match
+    assert evaluate_final("board", apps, wins).is_none()
+    // "dash" IS a word prefix -> matches
+    match evaluate_final("dash", apps, wins) {
+        .Some(c) => assert c.title == "Dashboard Overview"
+        .None => assert false
+    }
+}
+
+test "levenshtein distance basics" {
+    assert levenshtein("", "") == 0i64
+    assert levenshtein("abc", "") == 3i64
+    assert levenshtein("obsidian", "obsidian") == 0i64
+    assert levenshtein("subsidian", "obsidian") == 2i64
+    assert levenshtein("safary", "safari") == 1i64
 }

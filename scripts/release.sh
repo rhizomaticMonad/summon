@@ -20,16 +20,17 @@ TAG="v${VERSION}"
 cd "$ROOT"
 
 echo "Bumping version to ${VERSION}..."
-sed -i '' "s/version: \".*\"/version: \"${VERSION}\"/" package.blood
+sed -i '' -E "s/^([[:space:]]*version: \")[^\"]+(\")/\1${VERSION}\2/" package.blood
 sed -i '' "s/^VERSION=\".*\"/VERSION=\"${VERSION}\"/" build.sh
-sed -i '' "s/stdout_str(\"summon .*\\\\n\")/stdout_str(\"summon ${VERSION}\\\\n\")/" src/main.blood
-sed -i '' "s/version \".*\"/version \"${VERSION}\"/" packaging/summon.cask.rb
+sed -i '' -E "s/stdout_str\(\"summon [^\"]+\\\\n\"\)/stdout_str(\"summon ${VERSION}\\\\n\")/" src/main.blood
+sed -i '' -E "s/^(  version \")[^\"]+(\")/\1${VERSION}\2/" packaging/summon.cask.rb
+sed -i '' -E "s/Summon-[0-9]+\.[0-9]+\.[0-9]+-macos-arm64\.zip/Summon-${VERSION}-macos-arm64.zip/g" README.md
 
-echo "Running tests and typecheck..."
-blood test && blood check
+echo "Running tests, typecheck, and lint..."
+blood test && blood check && blood lint
 
 echo "Committing and tagging ${TAG}..."
-git add -A
+git add package.blood build.sh src/main.blood packaging/summon.cask.rb README.md
 git commit -m "Release ${TAG}"
 git push origin main
 git tag "$TAG"

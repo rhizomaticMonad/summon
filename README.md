@@ -40,7 +40,8 @@ Open **Settings...** from the Summon menu bar icon:
 
 - **Trigger Keybind**: Hold or Double-tap mode across `Left ⌥`, `Right ⌥`, `Left ⌘`, `Right ⌘`, `Left ⌃`, `Right ⌃`, `Fn`, or record any custom key combo.
 - **HUD Position**: Top-center or Bottom-center.
-- **Rim Style**: `Sanguine`, `Pearl`, `Prism` (inspired by [Blood Hex](https://anoma.ly/hex/)), or `Custom` with curated swatches, a 12-step hue strip, and glow intensity controls.
+- **Rim Style**: `Sanguine`, `Pearl`, `Prism` (inspired by [Hex](https://anoma.ly/hex/)), or `Custom` with curated swatches, a 12-step hue strip, and glow intensity controls.
+- **Keep Mic Warm**: Enabled by default for instant mid-word snap. Turn off in Settings if using Bluetooth headsets such as AirPods.
 - **Launch at Login**: Managed via `~/Library/LaunchAgents/com.rhizomaticmonad.summon.plist`.
 
 ## Architecture
@@ -50,15 +51,25 @@ Summon follows the same split as [Hex](https://anoma.ly/hex/):
 - **Pure Blood** (`src/`): App state machine, cohort matcher, 240Hz HUD physics, JSON config/history store, stats engine, and the obsidian `pkg/ui` window (onboarding, History & Stats, Settings).
 - **Thin macOS Host** (`host/`): Objective-C/C/Metal shim compiled directly by `blood build` for AppKit, Metal, AVAudioEngine, Accessibility, and `CGEventTap`, plus dynamic loading of [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). Zero Swift runtime, zero Xcode project.
 
+## Screenshots
+
+<p align="center">
+  <img src="assets/screenshots/history.png" width="48%" alt="Summon History and Stats" />
+  <img src="assets/screenshots/settings.png" width="48%" alt="Summon Settings" />
+</p>
+<p align="center">
+  <img src="assets/screenshots/setup.png" width="48%" alt="Summon Setup Checklist" />
+</p>
+
 ## Building from Source
 
-Requires the [Blood](https://github.com/anomalyco/blood) compiler and macOS Command Line Tools.
+Requires the [Blood](https://github.com/anomalyco/blood) compiler and macOS Command Line Tools (macOS 15+ arm64). On a fresh clone, `./build.sh` automatically downloads and SHA-256-verifies `sherpa-onnx` v2.0.4 into `vendor/lib/`.
 
 ```bash
-# Run unit tests + typecheck
-blood test && blood check
+# Run unit tests, typecheck, and lint
+blood test && blood check && blood lint
 
-# Build, sign, and package into .build/Summon.app and .build/Summon-0.1.0-macos-arm64.zip
+# Build, sign, and package into .build/Summon.app and .build/Summon-0.3.0-macos-arm64.zip
 APP_BUNDLE=.build/Summon.app ./build.sh --package
 ```
 

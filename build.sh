@@ -13,7 +13,10 @@ if [ -z "$BLOOD" ] || [ ! -x "$BLOOD" ]; then
   exit 1
 fi
 
-VERSION="0.2.0"
+VERSION="0.3.0"
+SHERPA_VERSION="2.0.4"
+SHERPA_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/v${SHERPA_VERSION}/sherpa-onnx-v${SHERPA_VERSION}-osx-arm64-shared-no-tts-lib.tar.bz2"
+SHERPA_SHA256="2862e2cbd00c5a94e1a939b48f56b9d15f3a7361535e63deb92937d1928539b5"
 PACKAGE=0
 for arg in "$@"; do
   case "$arg" in
@@ -23,6 +26,24 @@ done
 
 BUILD_DIR="$ROOT/.build"
 mkdir -p "$BUILD_DIR"
+
+if [ ! -f "$SHERPA_LIB/libsherpa-onnx-c-api.dylib" ] || [ ! -f "$SHERPA_LIB/libonnxruntime.dylib" ]; then
+  echo "Downloading sherpa-onnx v${SHERPA_VERSION} libraries..."
+  TMP_SHERPA="$BUILD_DIR/sherpa-onnx.tar.bz2"
+  curl -fsSL "$SHERPA_URL" -o "$TMP_SHERPA"
+  GOT_SHA="$(shasum -a 256 "$TMP_SHERPA" | awk '{print $1}')"
+  if [ "$GOT_SHA" != "$SHERPA_SHA256" ]; then
+    rm -f "$TMP_SHERPA"
+    echo "ERROR: sherpa-onnx checksum mismatch (got $GOT_SHA, want $SHERPA_SHA256)" >&2
+    exit 1
+  fi
+  rm -rf "$BUILD_DIR/sherpa_extract"
+  mkdir -p "$BUILD_DIR/sherpa_extract" "$SHERPA_LIB"
+  tar -xjf "$TMP_SHERPA" -C "$BUILD_DIR/sherpa_extract"
+  cp "$BUILD_DIR/sherpa_extract"/*/lib/libsherpa-onnx-c-api.dylib "$SHERPA_LIB/"
+  cp "$BUILD_DIR/sherpa_extract"/*/lib/libonnxruntime.dylib "$SHERPA_LIB/"
+  rm -rf "$TMP_SHERPA" "$BUILD_DIR/sherpa_extract"
+fi
 
 if [ ! -f "$ROOT/assets/AppIcon.icns" ] || [ "$ROOT/scripts/gen_icon.m" -nt "$ROOT/assets/AppIcon.icns" ]; then
   echo "Generating Summon app icon..."
@@ -39,6 +60,9 @@ echo "Testing Summon (Blood)..."
 
 echo "Checking Summon (Blood)..."
 (cd "$ROOT" && "$BLOOD" check)
+
+echo "Linting Summon (Blood)..."
+(cd "$ROOT" && "$BLOOD" lint)
 
 echo "Building Summon (Blood + ObjC/C/Metal host)..."
 (cd "$ROOT" && "$BLOOD" build summon.main -o "$BUILD_DIR/Summon")
@@ -71,7 +95,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
   <key>CFBundleName</key><string>Summon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleVersion</key><string>4</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>

@@ -13,6 +13,7 @@
 
 #include "sm_host.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
@@ -33,6 +34,8 @@ static const CGFloat kRestCY  = 27.0;
 
 static NSString *const kLaunchAgentLabel = @"com.rhizomaticmonad.summon";
 static NSString *const kModelArchiveURL  = @"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8.tar.bz2";
+static NSString *const kModelArchiveSHA256 = @"7bd33a914e93370a1ba9c2066d9e841bdcad8613fa2a00537c1ae15d851a14d8";
+static const long long kLogRotateBytes = 1024 * 1024;
 
 // -----------------------------------------------------------------------------
 // Dynamic paths ($HOME/.local/share/summon)
@@ -86,6 +89,19 @@ uint64_t sm_host_unix_sec(void) {
     return (uint64_t)time(NULL);
 }
 
+static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static size_t sm_utf8_safe_len(const char *s, size_t max_len) {
+    if (!s || max_len == 0) return 0;
+    size_t len = strlen(s);
+    if (len <= max_len) return len;
+    size_t cut = max_len;
+    while (cut > 0 && ((unsigned char)s[cut] & 0xC0u) == 0x80u) {
+        cut--;
+    }
+    return cut;
+}
+
 static void sm_log_cstr(const char *msg) {
     if (!msg) return;
     struct timeval tv;
@@ -96,10 +112,20 @@ static void sm_log_cstr(const char *msg) {
     snprintf(ts, sizeof(ts), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
              gmt.tm_year + 1900, gmt.tm_mon + 1, gmt.tm_mday,
              gmt.tm_hour, gmt.tm_min, gmt.tm_sec, (int)(tv.tv_usec / 1000));
-    FILE *f = fopen(sm_log_path_ns().fileSystemRepresentation, "ab");
-    if (!f) return;
-    fprintf(f, "%s %s\n", ts, msg);
-    fclose(f);
+    const char *path = sm_log_path_ns().fileSystemRepresentation;
+    pthread_mutex_lock(&g_log_mu);
+    struct stat st;
+    if (stat(path, &st) == 0 && st.st_size >= kLogRotateBytes) {
+        char bak[2048];
+        snprintf(bak, sizeof(bak), "%s.1", path);
+        rename(path, bak);
+    }
+    FILE *f = fopen(path, "ab");
+    if (f) {
+        fprintf(f, "%s %s\n", ts, msg);
+        fclose(f);
+    }
+    pthread_mutex_unlock(&g_log_mu);
 }
 
 void sm_host_log(const uint8_t *msg, size_t len) {
@@ -165,8 +191,9 @@ static void push_event(int32_t kind, uint64_t gen, int32_t arg, const char *text
     e->gen = gen;
     e->arg = arg;
     if (text && text[0]) {
-        strncpy(e->text, text, sizeof(e->text) - 1);
-        e->text[sizeof(e->text) - 1] = '\0';
+        size_t n = sm_utf8_safe_len(text, sizeof(e->text) - 1);
+        if (n > 0) memcpy(e->text, text, n);
+        e->text[n] = '\0';
     } else {
         e->text[0] = '\0';
     }
@@ -189,29 +216,26 @@ int32_t sm_host_poll_event(int32_t *ev_kind, uint64_t *ev_gen, int32_t *ev_arg,
                            uint8_t *text_out, size_t text_cap) {
     pthread_mutex_lock(&g_ev_mu);
     if (g_ev_head == g_ev_tail) {
-        pthread_mutex_unlock(&g_ev_mu);
         if (g_wake_r >= 0) {
             uint8_t drain[64];
             while (read(g_wake_r, drain, sizeof(drain)) > 0) {}
         }
+        pthread_mutex_unlock(&g_ev_mu);
         return 0;
     }
     SmEvent e = g_ev_q[g_ev_tail];
     g_ev_tail = (g_ev_tail + 1u) % SM_EV_CAP;
-    bool empty_now = (g_ev_head == g_ev_tail);
-    pthread_mutex_unlock(&g_ev_mu);
-
-    if (empty_now && g_wake_r >= 0) {
+    if (g_ev_head == g_ev_tail && g_wake_r >= 0) {
         uint8_t drain[64];
         while (read(g_wake_r, drain, sizeof(drain)) > 0) {}
     }
+    pthread_mutex_unlock(&g_ev_mu);
 
     if (ev_kind) *ev_kind = e.kind;
     if (ev_gen) *ev_gen = e.gen;
     if (ev_arg) *ev_arg = e.arg;
     if (text_out && text_cap > 0) {
-        size_t len = strlen(e.text);
-        if (len > text_cap) len = text_cap;
+        size_t len = sm_utf8_safe_len(e.text, text_cap);
         if (len > 0) memcpy(text_out, e.text, len);
         return (int32_t)len;
     }
@@ -605,10 +629,10 @@ static NSString *const kHexRimMetalSource = @
 // -----------------------------------------------------------------------------
 @interface SMHudController : NSObject {
     SmHudSpring _spring;
-    _Atomic(float) _atomicLevel;
     uint64_t _animGen;
     BOOL _visible;
     BOOL _hasIcon;
+    BOOL _listening;
     CFTimeInterval _lastTime;
     id _displayLink;
     NSTimer *_fallbackTimer;
@@ -638,6 +662,14 @@ static NSString *const kHexRimMetalSource = @
 @end
 
 static SMHudController *g_hud = nil;
+static _Atomic(float) g_hud_level = 0.0f;
+
+static float sm_clamp01(float v, float fallback) {
+    if (!isfinite(v)) return fallback;
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
 
 static void init_spring_state(SmHudSpring *s, int32_t rim) {
     memset(s, 0, sizeof(*s));
@@ -676,7 +708,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
     _glowGain = 1.0f;
     _hudPos = 0;
     init_spring_state(&_spring, _rimMat);
-    atomic_init(&_atomicLevel, 0.0f);
+    atomic_store(&g_hud_level, 0.0f);
 
     _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, kCanvasW, kCanvasH)
                                         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
@@ -793,9 +825,10 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 }
 
 - (void)setLevel:(float)lvl {
+    if (!isfinite(lvl)) lvl = 0.0f;
     if (lvl < 0.0f) lvl = 0.0f;
     if (lvl > 1.0f) lvl = 1.0f;
-    atomic_store(&_atomicLevel, lvl);
+    atomic_store(&g_hud_level, lvl);
 }
 
 - (void)startDisplayLoop {
@@ -850,7 +883,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 }
 
 - (void)stepAndRenderWithDt:(float)dt {
-    _spring.target_level = atomic_load(&_atomicLevel);
+    _spring.target_level = atomic_load(&g_hud_level);
     _spring.rim_mat = _rimMat;
     sm_hud_spring_step(&_spring, dt);
 
@@ -926,7 +959,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
             NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular],
             NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.56]
         };
-        NSString *tail = [NSString stringWithFormat:@"  ·  %@", secondary];
+        NSString *tail = (primary.length > 0) ? [NSString stringWithFormat:@"  ·  %@", secondary] : secondary;
         [out appendAttributedString:[[NSAttributedString alloc] initWithString:tail attributes:sAttrs]];
     }
     _textLabel.attributedStringValue = out;
@@ -935,6 +968,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 
 - (void)armListen {
     dispatch_async(dispatch_get_main_queue(), ^{
+        self->_listening = YES;
         self->_animGen++;
         uint64_t gen = self->_animGen;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -982,6 +1016,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 
         NSString *clean = [primary stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (clean.length == 0) {
+            self->_textLabel.stringValue = @"";
             self->_spring.target_w = (float)kOrbW;
         } else {
             CGFloat textW = [self setAttributedPrimary:clean secondary:secondary];
@@ -1006,6 +1041,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 
 - (void)showSnapTitle:(NSString *)title secondary:(NSString *)secondary icon:(NSImage *)icon {
     dispatch_async(dispatch_get_main_queue(), ^{
+        self->_listening = NO;
         self->_animGen++;
         uint64_t gen = self->_animGen;
         self->_hasIcon = YES;
@@ -1039,6 +1075,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 
 - (void)showNoMatchHeard:(NSString *)heard {
     dispatch_async(dispatch_get_main_queue(), ^{
+        self->_listening = NO;
         self->_animGen++;
         uint64_t gen = self->_animGen;
         self->_hasIcon = YES;
@@ -1071,8 +1108,9 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 
 - (void)cancelHide {
     dispatch_async(dispatch_get_main_queue(), ^{
+        self->_listening = NO;
         self->_animGen++;
-        atomic_store(&self->_atomicLevel, 0.0f);
+        atomic_store(&g_hud_level, 0.0f);
         self->_spring.target_reveal = 0.0f;
         self->_spring.target_slide_y = -5.0f;
         self->_spring.active = 1;
@@ -1084,6 +1122,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 
 - (void)runPreview {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_listening) return;
         self->_animGen++;
         uint64_t gen = self->_animGen;
         self->_hasIcon = NO;
@@ -1118,7 +1157,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
             float lvl = pulses[i].lvl;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(pulses[i].t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (self->_animGen != gen) return;
-                atomic_store(&self->_atomicLevel, lvl);
+                atomic_store(&g_hud_level, lvl);
             });
         }
 
@@ -1133,7 +1172,7 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (self->_animGen != gen) return;
-            atomic_store(&self->_atomicLevel, 0.0f);
+            atomic_store(&g_hud_level, 0.0f);
             NSString *obsPath = @"/Applications/Obsidian.app";
             BOOL hasObs = [NSFileManager.defaultManager fileExistsAtPath:obsPath];
             NSString *iconPath = hasObs ? obsPath : @"/System/Library/CoreServices/Finder.app";
@@ -1148,39 +1187,50 @@ static void apply_glass_kvc(NSView *gv, id val, NSString *key, NSString *setterN
 
 // C HUD entry points
 void sm_hud_set_style(int32_t rim_mat, float r, float g, float b, float glow_gain, int32_t hud_pos) {
+    float cr = sm_clamp01(r, 0.16f);
+    float cg = sm_clamp01(g, 0.86f);
+    float cb = sm_clamp01(b, 0.62f);
+    float gg = isfinite(glow_gain) ? glow_gain : 1.0f;
+    if (gg < 0.4f) gg = 0.4f;
+    if (gg > 2.0f) gg = 2.0f;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!g_hud) return;
         g_hud.rimMat = rim_mat;
-        g_hud.customR = r;
-        g_hud.customG = g;
-        g_hud.customB = b;
-        g_hud.glowGain = glow_gain < 0.4f ? 0.4f : (glow_gain > 2.0f ? 2.0f : glow_gain);
+        g_hud.customR = cr;
+        g_hud.customG = cg;
+        g_hud.customB = cb;
+        g_hud.glowGain = gg;
         g_hud.hudPos = (hud_pos == 1) ? 1 : 0;
         [g_hud repositionForPointer];
     });
 }
 
 void sm_hud_arm_listen(void) {
-    if (g_hud) [g_hud armListen];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_hud) return;
+        [g_hud armListen];
+    });
 }
 
 void sm_hud_update_partial(const uint8_t *primary, size_t plen,
                            const uint8_t *secondary, size_t slen) {
-    if (!g_hud) return;
     NSString *p = (primary && plen) ? [[NSString alloc] initWithBytes:primary length:plen encoding:NSUTF8StringEncoding] : @"";
     NSString *s = (secondary && slen) ? [[NSString alloc] initWithBytes:secondary length:slen encoding:NSUTF8StringEncoding] : @"";
-    [g_hud updatePrimary:(p ?: @"") secondary:(s ?: @"")];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_hud) return;
+        [g_hud updatePrimary:(p ?: @"") secondary:(s ?: @"")];
+    });
 }
 
 void sm_hud_snap(const uint8_t *title, size_t tlen,
                  const uint8_t *secondary, size_t slen,
                  const uint8_t *icon_path, size_t ilen,
                  int32_t pid) {
-    if (!g_hud) return;
     NSString *t = (title && tlen) ? [[NSString alloc] initWithBytes:title length:tlen encoding:NSUTF8StringEncoding] : @"";
     NSString *s = (secondary && slen) ? [[NSString alloc] initWithBytes:secondary length:slen encoding:NSUTF8StringEncoding] : @"";
     NSString *ip = (icon_path && ilen) ? [[NSString alloc] initWithBytes:icon_path length:ilen encoding:NSUTF8StringEncoding] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_hud) return;
         NSImage *icon = nil;
         if (pid > 0) {
             icon = [NSRunningApplication runningApplicationWithProcessIdentifier:pid].icon;
@@ -1196,17 +1246,25 @@ void sm_hud_snap(const uint8_t *title, size_t tlen,
 }
 
 void sm_hud_no_match(const uint8_t *heard, size_t hlen) {
-    if (!g_hud) return;
     NSString *h = (heard && hlen) ? [[NSString alloc] initWithBytes:heard length:hlen encoding:NSUTF8StringEncoding] : @"";
-    [g_hud showNoMatchHeard:(h ?: @"")];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_hud) return;
+        [g_hud showNoMatchHeard:(h ?: @"")];
+    });
 }
 
 void sm_hud_cancel(void) {
-    if (g_hud) [g_hud cancelHide];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_hud) return;
+        [g_hud cancelHide];
+    });
 }
 
 void sm_hud_preview(void) {
-    if (g_hud) [g_hud runPreview];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_hud) return;
+        [g_hud runPreview];
+    });
 }
 
 // -----------------------------------------------------------------------------
@@ -1227,7 +1285,8 @@ static BOOL g_streaming = NO;
 static uint64_t g_asr_gen = 0;
 
 static dispatch_queue_t g_asr_q = nil;
-static uint64_t g_asr_rec = 0;
+static _Atomic(uint64_t) g_asr_rec = 0;
+static _Atomic(BOOL) g_warm_mic = YES;
 static uint64_t g_asr_stream = 0;
 static uint64_t g_asr_stream_gen = 0;
 static char g_last_partial[512];
@@ -1265,7 +1324,7 @@ static void handle_audio_buffer(AVAudioPCMBuffer *buffer) {
         g_ring_w = (g_ring_w + 1) % RING_CAP;
         if (g_ring_count < RING_CAP) g_ring_count++;
     }
-    if (g_streaming && g_asr_rec != 0) {
+    if (g_streaming && atomic_load(&g_asr_rec) != 0) {
         emit = YES;
         gen = g_asr_gen;
         chunkCopy = (float *)malloc(sizeof(float) * (size_t)count);
@@ -1282,15 +1341,17 @@ static void handle_audio_buffer(AVAudioPCMBuffer *buffer) {
         if (g_hud) [g_hud setLevel:lvl];
 
         dispatch_async(g_asr_q, ^{
-            if (g_asr_stream_gen == gen && g_asr_stream != 0 && g_asr_rec != 0) {
+            uint64_t rec = atomic_load(&g_asr_rec);
+            if (g_asr_stream_gen == gen && g_asr_stream != 0 && rec != 0) {
                 uint8_t txt[512];
                 double dec_ms = 0.0;
-                int32_t n = sm_asr_feed(g_asr_rec, g_asr_stream, chunkCopy, (size_t)count, txt, sizeof(txt) - 1, &dec_ms);
+                int32_t n = sm_asr_feed(rec, g_asr_stream, chunkCopy, (size_t)count, txt, sizeof(txt) - 1, &dec_ms);
                 if (n > 0) {
                     txt[n] = '\0';
                     if (strcmp((const char *)txt, g_last_partial) != 0) {
-                        strncpy(g_last_partial, (const char *)txt, sizeof(g_last_partial) - 1);
-                        g_last_partial[sizeof(g_last_partial) - 1] = '\0';
+                        size_t cn = sm_utf8_safe_len((const char *)txt, sizeof(g_last_partial) - 1);
+                        if (cn > 0) memcpy(g_last_partial, txt, cn);
+                        g_last_partial[cn] = '\0';
                         push_event(SM_EV_ASR_PARTIAL, gen, (int32_t)llround(dec_ms * 10.0), (const char *)txt);
                     }
                 }
@@ -1298,6 +1359,18 @@ static void handle_audio_buffer(AVAudioPCMBuffer *buffer) {
             free(chunkCopy);
         });
     }
+}
+
+static void stop_audio_if_running(void) {
+    if (!g_audio_engine || !g_audio_running) return;
+    [g_audio_engine.inputNode removeTapOnBus:0];
+    [g_audio_engine stop];
+    g_audio_running = NO;
+    pthread_mutex_lock(&g_audio_mu);
+    g_ring_w = 0;
+    g_ring_count = 0;
+    pthread_mutex_unlock(&g_audio_mu);
+    sm_log_cstr("audio_stopped");
 }
 
 static BOOL start_audio_if_authorized(void) {
@@ -1336,12 +1409,36 @@ static BOOL start_audio_if_authorized(void) {
     return NO;
 }
 
+void sm_host_set_warm_mic(int32_t enabled) {
+    BOOL want = (enabled != 0);
+    atomic_store(&g_warm_mic, want);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (want) {
+            if (!g_audio_running) {
+                start_audio_if_authorized();
+                push_event(SM_EV_PERM_CHANGED, 0, 0, NULL);
+            }
+        } else {
+            pthread_mutex_lock(&g_audio_mu);
+            BOOL busy = g_streaming;
+            pthread_mutex_unlock(&g_audio_mu);
+            if (!busy && g_audio_running) {
+                stop_audio_if_running();
+                push_event(SM_EV_PERM_CHANGED, 0, 0, NULL);
+            }
+        }
+    });
+}
+
 void sm_host_asr_begin(uint64_t gen) {
+    if (!atomic_load(&g_warm_mic)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            start_audio_if_authorized();
+        });
+    }
     int take = 0;
     float *pre = NULL;
     pthread_mutex_lock(&g_audio_mu);
-    g_streaming = YES;
-    g_asr_gen = gen;
     take = g_ring_count < 1920 ? g_ring_count : 1920; // 120ms pre-roll
     if (take > 0) {
         pre = (float *)malloc(sizeof(float) * (size_t)take);
@@ -1350,8 +1447,8 @@ void sm_host_asr_begin(uint64_t gen) {
             for (int i = 0; i < take; i++) pre[i] = g_ring[(start + i) % RING_CAP];
         }
     }
-    pthread_mutex_unlock(&g_audio_mu);
-
+    // Enqueue stream creation before flipping g_streaming so chunk 0 always
+    // executes after stream creation on the serial g_asr_q.
     dispatch_async(g_asr_q, ^{
         if (g_asr_stream) {
             sm_asr_stream_free(g_asr_stream);
@@ -1359,23 +1456,29 @@ void sm_host_asr_begin(uint64_t gen) {
         }
         g_last_partial[0] = '\0';
         g_asr_stream_gen = gen;
-        if (!g_asr_rec) {
+        uint64_t rec = atomic_load(&g_asr_rec);
+        if (!rec) {
             if (pre) free(pre);
             return;
         }
-        g_asr_stream = sm_asr_stream_new(g_asr_rec);
+        g_asr_stream = sm_asr_stream_new(rec);
         if (pre && take > 0 && g_asr_stream) {
             uint8_t txt[512];
             double dec_ms = 0.0;
-            int32_t n = sm_asr_feed(g_asr_rec, g_asr_stream, pre, (size_t)take, txt, sizeof(txt) - 1, &dec_ms);
+            int32_t n = sm_asr_feed(rec, g_asr_stream, pre, (size_t)take, txt, sizeof(txt) - 1, &dec_ms);
             if (n > 0) {
                 txt[n] = '\0';
-                strncpy(g_last_partial, (const char *)txt, sizeof(g_last_partial) - 1);
+                size_t cn = sm_utf8_safe_len((const char *)txt, sizeof(g_last_partial) - 1);
+                if (cn > 0) memcpy(g_last_partial, txt, cn);
+                g_last_partial[cn] = '\0';
                 push_event(SM_EV_ASR_PARTIAL, gen, (int32_t)llround(dec_ms * 10.0), (const char *)txt);
             }
         }
         if (pre) free(pre);
     });
+    g_asr_gen = gen;
+    g_streaming = YES;
+    pthread_mutex_unlock(&g_audio_mu);
 }
 
 void sm_host_asr_end_flush(uint64_t gen) {
@@ -1384,13 +1487,20 @@ void sm_host_asr_end_flush(uint64_t gen) {
     pthread_mutex_unlock(&g_audio_mu);
     if (g_hud) [g_hud setLevel:0.0f];
 
+    if (!atomic_load(&g_warm_mic)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            stop_audio_if_running();
+        });
+    }
+
     dispatch_async(g_asr_q, ^{
-        if (g_asr_stream_gen != gen || g_asr_stream == 0 || g_asr_rec == 0) {
+        uint64_t rec = atomic_load(&g_asr_rec);
+        if (g_asr_stream_gen != gen || g_asr_stream == 0 || rec == 0) {
             push_event(SM_EV_ASR_FINAL, gen, 0, "");
             return;
         }
         uint8_t txt[512];
-        int32_t n = sm_asr_flush(g_asr_rec, g_asr_stream, txt, sizeof(txt) - 1);
+        int32_t n = sm_asr_flush(rec, g_asr_stream, txt, sizeof(txt) - 1);
         txt[n > 0 ? n : 0] = '\0';
         sm_asr_stream_free(g_asr_stream);
         g_asr_stream = 0;
@@ -1404,6 +1514,12 @@ void sm_host_asr_cancel(uint64_t gen) {
     if (g_asr_gen == gen) g_streaming = NO;
     pthread_mutex_unlock(&g_audio_mu);
     if (g_hud) [g_hud setLevel:0.0f];
+
+    if (!atomic_load(&g_warm_mic)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            stop_audio_if_running();
+        });
+    }
 
     dispatch_async(g_asr_q, ^{
         if (g_asr_stream_gen == gen && g_asr_stream != 0) {
@@ -1430,7 +1546,29 @@ static BOOL model_files_present(void) {
     return YES;
 }
 
+static NSString *sha256_of_file(NSString *path) {
+    FILE *f = fopen(path.fileSystemRepresentation, "rb");
+    if (!f) return nil;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    uint8_t buf[65536];
+    size_t n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
+    }
+    fclose(f);
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
 static void boot_asr_engine_async(void) {
+    atomic_store(&g_model_status, SM_MODEL_LOADING);
+    push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_LOADING, "Loading speech model...");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *dir = sm_model_dir_ns();
         const char *cdir = dir.fileSystemRepresentation;
@@ -1440,16 +1578,17 @@ static void boot_asr_engine_async(void) {
             atomic_store(&g_model_status, SM_MODEL_READY);
             atomic_store(&g_model_progress, 100);
             dispatch_async(g_asr_q, ^{
-                if (g_asr_rec) sm_asr_destroy(g_asr_rec);
-                g_asr_rec = rec;
+                uint64_t old = atomic_exchange(&g_asr_rec, rec);
+                if (old) sm_asr_destroy(old);
                 sm_log_fmt(@"engine_ready vocab=%d", vocab);
                 push_event(SM_EV_ENGINE_READY, 0, vocab, NULL);
                 push_event(SM_EV_MODEL_STATE, 100, SM_MODEL_READY, "Ready");
             });
         } else {
-            sm_log_cstr("engine_init_failed");
+            sm_log_cstr("engine_init_failed_removing_corrupt_model");
+            [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
             atomic_store(&g_model_status, SM_MODEL_ERROR);
-            push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Failed to initialize speech engine");
+            push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Failed to load speech model. Retry to download.");
         }
     });
 }
@@ -1477,7 +1616,13 @@ static SMModelDownloader *g_downloader = nil;
 @implementation SMModelDownloader
 
 - (void)start {
-    if (atomic_load(&g_model_status) == SM_MODEL_DOWNLOADING) return;
+    int32_t st = atomic_load(&g_model_status);
+    if (st == SM_MODEL_DOWNLOADING || st == SM_MODEL_LOADING) return;
+    if (_session) {
+        [_session invalidateAndCancel];
+        _session = nil;
+        _task = nil;
+    }
     atomic_store(&g_model_status, SM_MODEL_DOWNLOADING);
     atomic_store(&g_model_progress, 0);
     _lastReportedPct = -1;
@@ -1511,19 +1656,44 @@ totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
 - (void)URLSession:(NSURLSession *)session
       downloadTask:(NSURLSessionDownloadTask *)downloadTask
 didFinishDownloadingToURL:(NSURL *)location {
-    (void)session; (void)downloadTask;
+    (void)session;
+    NSHTTPURLResponse *http = [downloadTask.response isKindOfClass:[NSHTTPURLResponse class]]
+        ? (NSHTTPURLResponse *)downloadTask.response
+        : nil;
+    if (http && (http.statusCode < 200 || http.statusCode >= 300)) {
+        sm_log_fmt(@"model_http_err status=%ld", (long)http.statusCode);
+        atomic_store(&g_model_status, SM_MODEL_ERROR);
+        push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Model server returned an error");
+        [session finishTasksAndInvalidate];
+        return;
+    }
+
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *base = sm_data_dir_ns();
     NSString *tmpArchive = [base stringByAppendingPathComponent:@"model_download.tar.bz2"];
     NSString *tmpExtract = [base stringByAppendingPathComponent:@"model_extract_tmp"];
+    NSString *stageDir = [base stringByAppendingPathComponent:@"model_stage_tmp"];
     [fm removeItemAtPath:tmpArchive error:nil];
     [fm removeItemAtPath:tmpExtract error:nil];
+    [fm removeItemAtPath:stageDir error:nil];
 
     NSError *err = nil;
     if (![fm moveItemAtURL:location toURL:[NSURL fileURLWithPath:tmpArchive] error:&err]) {
         sm_log_fmt(@"model_move_err %@", err.localizedDescription ?: @"unknown");
         atomic_store(&g_model_status, SM_MODEL_ERROR);
         push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Could not save model archive");
+        [session finishTasksAndInvalidate];
+        return;
+    }
+
+    push_event(SM_EV_MODEL_STATE, 99, SM_MODEL_DOWNLOADING, "Verifying speech model...");
+    NSString *gotSha = sha256_of_file(tmpArchive);
+    if (!gotSha || ![gotSha isEqualToString:kModelArchiveSHA256]) {
+        [fm removeItemAtPath:tmpArchive error:nil];
+        sm_log_fmt(@"model_sha_mismatch got=%@ want=%@", gotSha ?: @"nil", kModelArchiveSHA256);
+        atomic_store(&g_model_status, SM_MODEL_ERROR);
+        push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Model checksum verification failed");
+        [session finishTasksAndInvalidate];
         return;
     }
 
@@ -1533,7 +1703,16 @@ didFinishDownloadingToURL:(NSURL *)location {
     NSTask *tar = [[NSTask alloc] init];
     tar.executableURL = [NSURL fileURLWithPath:@"/usr/bin/tar"];
     tar.arguments = @[@"-xjf", tmpArchive, @"-C", tmpExtract];
-    [tar launchAndReturnError:&err];
+    BOOL launched = [tar launchAndReturnError:&err];
+    if (!launched) {
+        [fm removeItemAtPath:tmpArchive error:nil];
+        [fm removeItemAtPath:tmpExtract error:nil];
+        sm_log_fmt(@"model_tar_launch_err %@", err.localizedDescription ?: @"unknown");
+        atomic_store(&g_model_status, SM_MODEL_ERROR);
+        push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Could not launch tar extractor");
+        [session finishTasksAndInvalidate];
+        return;
+    }
     [tar waitUntilExit];
     [fm removeItemAtPath:tmpArchive error:nil];
 
@@ -1542,38 +1721,57 @@ didFinishDownloadingToURL:(NSURL *)location {
         sm_log_fmt(@"model_extract_err status=%d", tar.terminationStatus);
         atomic_store(&g_model_status, SM_MODEL_ERROR);
         push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Could not extract speech model");
+        [session finishTasksAndInvalidate];
         return;
     }
 
-    NSString *dest = sm_model_dir_ns();
-    [fm createDirectoryAtPath:dest withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:stageDir withIntermediateDirectories:YES attributes:nil error:nil];
     NSArray<NSString *> *req = @[@"encoder.int8.onnx", @"decoder.int8.onnx", @"joiner.int8.onnx", @"tokens.txt"];
     BOOL ok = YES;
     for (NSString *fn in req) {
         NSString *src = find_file_recursive(tmpExtract, fn);
         if (!src) { ok = NO; break; }
-        NSString *dst = [dest stringByAppendingPathComponent:fn];
-        [fm removeItemAtPath:dst error:nil];
+        NSString *dst = [stageDir stringByAppendingPathComponent:fn];
         if (![fm moveItemAtPath:src toPath:dst error:nil]) { ok = NO; break; }
     }
     [fm removeItemAtPath:tmpExtract error:nil];
 
     if (!ok) {
+        [fm removeItemAtPath:stageDir error:nil];
         sm_log_cstr("model_missing_files_after_extract");
         atomic_store(&g_model_status, SM_MODEL_ERROR);
         push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Downloaded model archive incomplete");
+        [session finishTasksAndInvalidate];
         return;
     }
-    sm_log_cstr("model_download_complete");
+
+    NSString *dest = sm_model_dir_ns();
+    [fm removeItemAtPath:dest error:nil];
+    if (![fm moveItemAtPath:stageDir toPath:dest error:&err]) {
+        [fm removeItemAtPath:stageDir error:nil];
+        sm_log_fmt(@"model_swap_err %@", err.localizedDescription ?: @"unknown");
+        atomic_store(&g_model_status, SM_MODEL_ERROR);
+        push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, "Could not install speech model");
+        [session finishTasksAndInvalidate];
+        return;
+    }
+
+    [session finishTasksAndInvalidate];
+    sm_log_cstr("model_download_complete_verified");
     boot_asr_engine_async();
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
-    (void)session; (void)task;
+    (void)task;
     if (error && atomic_load(&g_model_status) == SM_MODEL_DOWNLOADING) {
         sm_log_fmt(@"model_download_err %@", error.localizedDescription ?: @"unknown");
         atomic_store(&g_model_status, SM_MODEL_ERROR);
         push_event(SM_EV_MODEL_STATE, 0, SM_MODEL_ERROR, error.localizedDescription.UTF8String ?: "Download failed");
+    }
+    if (session == _session) {
+        [_session finishTasksAndInvalidate];
+        _session = nil;
+        _task = nil;
     }
 }
 
@@ -1604,6 +1802,7 @@ void sm_host_start_model_download(void) {
 static CFMachPortRef g_tap = NULL;
 static CFRunLoopSourceRef g_tap_src = NULL;
 static CFRunLoopRef g_tap_rl = NULL;
+static dispatch_semaphore_t g_tap_exit_sem = nil;
 static BOOL g_tap_active = NO;
 
 static pthread_mutex_t g_hk_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1618,6 +1817,18 @@ static BOOL g_trig_cancelled = NO;
 static BOOL g_dtap_active = NO;
 static uint64_t g_last_tap_up_ms = 0;
 static uint64_t g_key_gen = 0;
+
+static BOOL is_fn_keycode(int64_t kc) {
+    switch (kc) {
+        case 122: case 120: case 99: case 118:
+        case 96: case 97: case 98: case 100:
+        case 101: case 109: case 103: case 111:
+        case 105: case 107: case 113: case 106:
+            return YES;
+        default:
+            return NO;
+    }
+}
 
 // IOKit NX device-dependent modifier masks
 static const uint64_t kNxDevLShift = 0x00000002ULL;
@@ -1741,9 +1952,20 @@ static BOOL eval_mod_target(int32_t kind, CGEventFlags flags, int64_t keyCode, B
 static CGEventRef sm_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
     (void)proxy; (void)refcon;
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        if (g_tap) CGEventTapEnable(g_tap, true);
+        if (g_tap && CFMachPortIsValid(g_tap)) CGEventTapEnable(g_tap, true);
+        uint64_t cancelGen = 0;
+        BOOL needCancel = NO;
+        pthread_mutex_lock(&g_hk_mu);
+        if (g_trig_down || g_dtap_active) {
+            needCancel = YES;
+            cancelGen = g_key_gen;
+        }
         g_trig_down = NO;
         g_trig_cancelled = NO;
+        g_dtap_active = NO;
+        g_last_tap_up_ms = 0;
+        pthread_mutex_unlock(&g_hk_mu);
+        if (needCancel) push_event(SM_EV_TRIGGER_CANCEL, cancelGen, 0, NULL);
         return event;
     }
 
@@ -1767,6 +1989,9 @@ static CGEventRef sm_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEve
                 return NULL;
             }
             uint32_t mods = norm_mods(CGEventGetFlags(event));
+            if (mods == 0 && !is_fn_keycode(kc)) {
+                return NULL;
+            }
             NSString *lbl = format_custom_label(mods, kc);
             pthread_mutex_lock(&g_hk_mu); g_capturing = NO; pthread_mutex_unlock(&g_hk_mu);
             int32_t packed = SM_KEY_CUSTOM | (((int32_t)kc & 0xFFFF) << 8);
@@ -1782,42 +2007,90 @@ static CGEventRef sm_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEve
             int64_t kc = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
             int64_t isRep = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat);
             uint32_t mods = norm_mods(CGEventGetFlags(event));
+
+            BOOL emitDown = NO, emitUp = NO, emitCancel = NO, swallow = NO;
+            uint64_t gen = 0;
+
+            pthread_mutex_lock(&g_hk_mu);
             if (kc == 53 && g_dtap_active) {
                 g_dtap_active = NO;
-                push_event(SM_EV_TRIGGER_CANCEL, g_key_gen, 0, NULL);
-                return NULL;
-            }
-            if (kc == hkKc && mods == hkMods) {
-                if (isRep != 0) return g_tap_active ? NULL : event;
-                if (hkMode == SM_MODE_DOUBLE_TAP) {
-                    if (g_dtap_active) {
-                        g_dtap_active = NO;
-                        push_event(SM_EV_TRIGGER_UP, g_key_gen, 0, NULL);
-                    } else {
-                        g_dtap_active = YES;
+                g_last_tap_up_ms = 0;
+                emitCancel = YES;
+                gen = g_key_gen;
+                swallow = YES;
+            } else if (kc == hkKc && mods == hkMods) {
+                swallow = g_tap_active;
+                if (isRep == 0) {
+                    if (hkMode == SM_MODE_DOUBLE_TAP) {
+                        if (g_dtap_active) {
+                            g_dtap_active = NO;
+                            g_last_tap_up_ms = 0;
+                            emitUp = YES;
+                            gen = g_key_gen;
+                        } else {
+                            uint64_t now = sm_uptime_ms();
+                            if (g_last_tap_up_ms > 0 && (now - g_last_tap_up_ms) <= 320ULL) {
+                                g_dtap_active = YES;
+                                g_last_tap_up_ms = 0;
+                                g_key_gen++;
+                                emitDown = YES;
+                                gen = g_key_gen;
+                            } else {
+                                g_trig_down = YES;
+                                g_trig_cancelled = NO;
+                            }
+                        }
+                    } else if (!g_trig_down) {
+                        g_trig_down = YES;
+                        g_trig_cancelled = NO;
                         g_key_gen++;
-                        push_event(SM_EV_TRIGGER_DOWN, g_key_gen, 0, NULL);
+                        emitDown = YES;
+                        gen = g_key_gen;
                     }
-                } else if (!g_trig_down) {
-                    g_trig_down = YES;
-                    g_trig_cancelled = NO;
-                    g_key_gen++;
-                    push_event(SM_EV_TRIGGER_DOWN, g_key_gen, 0, NULL);
                 }
-                return g_tap_active ? NULL : event;
-            }
-            if (g_trig_down && !g_trig_cancelled) {
+            } else if (g_trig_down && !g_trig_cancelled) {
                 g_trig_cancelled = YES;
-                push_event(SM_EV_TRIGGER_CANCEL, g_key_gen, 0, NULL);
+                g_last_tap_up_ms = 0;
+                if (hkMode == SM_MODE_HOLD) {
+                    emitCancel = YES;
+                    gen = g_key_gen;
+                }
             }
-        } else if (type == kCGEventKeyUp && hkMode == SM_MODE_HOLD) {
+            pthread_mutex_unlock(&g_hk_mu);
+
+            if (emitCancel) push_event(SM_EV_TRIGGER_CANCEL, gen, 0, NULL);
+            if (emitDown) push_event(SM_EV_TRIGGER_DOWN, gen, 0, NULL);
+            if (emitUp) push_event(SM_EV_TRIGGER_UP, gen, 0, NULL);
+            return swallow ? NULL : event;
+        } else if (type == kCGEventKeyUp) {
             int64_t kc = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-            if (kc == hkKc && g_trig_down) {
-                BOOL wasCancel = g_trig_cancelled;
-                g_trig_down = NO;
-                g_trig_cancelled = NO;
-                if (!wasCancel) push_event(SM_EV_TRIGGER_UP, g_key_gen, 0, NULL);
-                return g_tap_active ? NULL : event;
+            if (kc == hkKc) {
+                BOOL emitUp = NO, swallow = NO;
+                uint64_t gen = 0;
+                pthread_mutex_lock(&g_hk_mu);
+                if (hkMode == SM_MODE_DOUBLE_TAP) {
+                    if (g_trig_down) {
+                        g_trig_down = NO;
+                        if (!g_trig_cancelled && !g_dtap_active) {
+                            g_last_tap_up_ms = sm_uptime_ms();
+                        } else {
+                            g_last_tap_up_ms = 0;
+                        }
+                        g_trig_cancelled = NO;
+                    }
+                } else if (g_trig_down) {
+                    BOOL wasCancel = g_trig_cancelled;
+                    g_trig_down = NO;
+                    g_trig_cancelled = NO;
+                    if (!wasCancel) {
+                        emitUp = YES;
+                        gen = g_key_gen;
+                    }
+                    swallow = g_tap_active;
+                }
+                pthread_mutex_unlock(&g_hk_mu);
+                if (emitUp) push_event(SM_EV_TRIGGER_UP, gen, 0, NULL);
+                return swallow ? NULL : event;
             }
         }
         return event;
@@ -1826,20 +2099,34 @@ static CGEventRef sm_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEve
     // Modifier-key triggers
     if (type == kCGEventKeyDown) {
         int64_t kc = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+        BOOL emitCancel = NO, swallow = NO;
+        uint64_t gen = 0;
+        pthread_mutex_lock(&g_hk_mu);
         if (kc == 53 && g_dtap_active) {
             g_dtap_active = NO;
-            push_event(SM_EV_TRIGGER_CANCEL, g_key_gen, 0, NULL);
-            return g_tap_active ? NULL : event;
-        }
-        if (g_trig_down && !g_trig_cancelled) {
+            g_last_tap_up_ms = 0;
+            emitCancel = YES;
+            gen = g_key_gen;
+            swallow = g_tap_active;
+        } else if (g_trig_down && !g_trig_cancelled) {
             g_trig_cancelled = YES;
-            push_event(SM_EV_TRIGGER_CANCEL, g_key_gen, 0, NULL);
+            g_last_tap_up_ms = 0;
+            if (hkMode == SM_MODE_HOLD) {
+                emitCancel = YES;
+                gen = g_key_gen;
+            }
         }
-        return event;
+        pthread_mutex_unlock(&g_hk_mu);
+        if (emitCancel) push_event(SM_EV_TRIGGER_CANCEL, gen, 0, NULL);
+        return swallow ? NULL : event;
     }
     if (type == kCGEventFlagsChanged) {
         CGEventFlags flags = CGEventGetFlags(event);
         int64_t kc = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+        BOOL emitDown = NO, emitUp = NO, emitCancel = NO;
+        uint64_t gen = 0;
+
+        pthread_mutex_lock(&g_hk_mu);
         BOOL others = NO;
         BOOL down = eval_mod_target(hkKind, flags, kc, g_trig_down, &others);
 
@@ -1850,16 +2137,16 @@ static CGEventRef sm_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEve
                 if (g_dtap_active) {
                     g_dtap_active = NO;
                     g_last_tap_up_ms = 0;
-                    push_event(SM_EV_TRIGGER_UP, g_key_gen, 0, NULL);
+                    emitUp = YES;
+                    gen = g_key_gen;
                 } else {
                     uint64_t now = sm_uptime_ms();
                     if (g_last_tap_up_ms > 0 && (now - g_last_tap_up_ms) <= 320ULL) {
                         g_dtap_active = YES;
                         g_last_tap_up_ms = 0;
                         g_key_gen++;
-                        push_event(SM_EV_TRIGGER_DOWN, g_key_gen, 0, NULL);
-                    } else {
-                        g_last_tap_up_ms = now;
+                        emitDown = YES;
+                        gen = g_key_gen;
                     }
                 }
             } else if (down && g_trig_down && others) {
@@ -1867,39 +2154,65 @@ static CGEventRef sm_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEve
                 g_last_tap_up_ms = 0;
             } else if (!down && g_trig_down) {
                 g_trig_down = NO;
-                if (g_trig_cancelled) g_last_tap_up_ms = 0;
+                if (!g_trig_cancelled && !g_dtap_active) {
+                    g_last_tap_up_ms = sm_uptime_ms();
+                } else {
+                    g_last_tap_up_ms = 0;
+                }
                 g_trig_cancelled = NO;
             }
-            return event;
+        } else {
+            // Hold mode
+            if (down && !g_trig_down) {
+                if (!others) {
+                    g_trig_down = YES;
+                    g_trig_cancelled = NO;
+                    g_key_gen++;
+                    emitDown = YES;
+                    gen = g_key_gen;
+                }
+            } else if (down && g_trig_down) {
+                if (others && !g_trig_cancelled) {
+                    g_trig_cancelled = YES;
+                    emitCancel = YES;
+                    gen = g_key_gen;
+                }
+            } else if (!down && g_trig_down) {
+                BOOL wasCancelled = g_trig_cancelled;
+                g_trig_down = NO;
+                g_trig_cancelled = NO;
+                if (!wasCancelled) {
+                    emitUp = YES;
+                    gen = g_key_gen;
+                }
+            }
         }
+        pthread_mutex_unlock(&g_hk_mu);
 
-        // Hold mode
-        if (down && !g_trig_down) {
-            if (!others) {
-                g_trig_down = YES;
-                g_trig_cancelled = NO;
-                g_key_gen++;
-                push_event(SM_EV_TRIGGER_DOWN, g_key_gen, 0, NULL);
-            }
-        } else if (down && g_trig_down) {
-            if (others && !g_trig_cancelled) {
-                g_trig_cancelled = YES;
-                push_event(SM_EV_TRIGGER_CANCEL, g_key_gen, 0, NULL);
-            }
-        } else if (!down && g_trig_down) {
-            BOOL wasCancelled = g_trig_cancelled;
-            g_trig_down = NO;
-            g_trig_cancelled = NO;
-            if (!wasCancelled) {
-                push_event(SM_EV_TRIGGER_UP, g_key_gen, 0, NULL);
-            }
-        }
+        if (emitCancel) push_event(SM_EV_TRIGGER_CANCEL, gen, 0, NULL);
+        if (emitDown) push_event(SM_EV_TRIGGER_DOWN, gen, 0, NULL);
+        if (emitUp) push_event(SM_EV_TRIGGER_UP, gen, 0, NULL);
     }
     return event;
 }
 
-void sm_host_set_hotkey(int32_t kind, int32_t keycode, uint32_t mods, int32_t mode) {
+void sm_host_session_done(uint64_t gen) {
     pthread_mutex_lock(&g_hk_mu);
+    if (gen == 0 || g_key_gen == gen) {
+        g_dtap_active = NO;
+        g_last_tap_up_ms = 0;
+    }
+    pthread_mutex_unlock(&g_hk_mu);
+}
+
+void sm_host_set_hotkey(int32_t kind, int32_t keycode, uint32_t mods, int32_t mode) {
+    BOOL needCancel = NO;
+    uint64_t cancelGen = 0;
+    pthread_mutex_lock(&g_hk_mu);
+    if (g_trig_down || g_dtap_active) {
+        needCancel = YES;
+        cancelGen = g_key_gen;
+    }
     g_hk_kind = kind;
     g_hk_keycode = keycode;
     g_hk_mods = mods;
@@ -1909,14 +2222,24 @@ void sm_host_set_hotkey(int32_t kind, int32_t keycode, uint32_t mods, int32_t mo
     g_dtap_active = NO;
     g_last_tap_up_ms = 0;
     pthread_mutex_unlock(&g_hk_mu);
+    if (needCancel) push_event(SM_EV_TRIGGER_CANCEL, cancelGen, 0, NULL);
 }
 
 void sm_host_begin_key_capture(void) {
+    BOOL needCancel = NO;
+    uint64_t cancelGen = 0;
     pthread_mutex_lock(&g_hk_mu);
+    if (g_trig_down || g_dtap_active) {
+        needCancel = YES;
+        cancelGen = g_key_gen;
+    }
     g_capturing = YES;
     g_trig_down = NO;
+    g_trig_cancelled = NO;
     g_dtap_active = NO;
+    g_last_tap_up_ms = 0;
     pthread_mutex_unlock(&g_hk_mu);
+    if (needCancel) push_event(SM_EV_TRIGGER_CANCEL, cancelGen, 0, NULL);
 }
 
 void sm_host_cancel_key_capture(void) {
@@ -1926,15 +2249,22 @@ void sm_host_cancel_key_capture(void) {
 }
 
 static void stop_tap(void) {
-    if (g_tap) CGEventTapEnable(g_tap, false);
+    if (g_tap && CFMachPortIsValid(g_tap)) CGEventTapEnable(g_tap, false);
     if (g_tap_rl) CFRunLoopStop(g_tap_rl);
+    if (g_tap_exit_sem) {
+        dispatch_semaphore_wait(g_tap_exit_sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)));
+        g_tap_exit_sem = nil;
+    }
     if (g_tap_src) { CFRelease(g_tap_src); g_tap_src = NULL; }
     if (g_tap) { CFRelease(g_tap); g_tap = NULL; }
     g_tap_rl = NULL;
     g_tap_active = NO;
+    pthread_mutex_lock(&g_hk_mu);
     g_trig_down = NO;
     g_trig_cancelled = NO;
     g_dtap_active = NO;
+    g_last_tap_up_ms = 0;
+    pthread_mutex_unlock(&g_hk_mu);
 }
 
 static BOOL start_tap(BOOL preferActive) {
@@ -1958,12 +2288,15 @@ static BOOL start_tap(BOOL preferActive) {
     g_tap_active = active;
     g_tap_src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0);
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_semaphore_t exitSem = dispatch_semaphore_create(0);
+    g_tap_exit_sem = exitSem;
     NSThread *t = [[NSThread alloc] initWithBlock:^{
         g_tap_rl = CFRunLoopGetCurrent();
         if (g_tap_src) CFRunLoopAddSource(g_tap_rl, g_tap_src, kCFRunLoopCommonModes);
         if (g_tap) CGEventTapEnable(g_tap, true);
         dispatch_semaphore_signal(sem);
         CFRunLoopRun();
+        dispatch_semaphore_signal(exitSem);
     }];
     t.qualityOfService = NSQualityOfServiceUserInteractive;
     t.name = @"com.rhizomaticmonad.summon.keymonitor";
@@ -2026,7 +2359,10 @@ static NSImage *summon_menu_icon(BOOL ready) {
 @property (nonatomic, strong) NSStatusItem *item;
 @property (nonatomic, strong) NSMenuItem *statusEntry;
 @property (nonatomic, assign) BOOL ready;
+@property (nonatomic, assign) BOOL lastIconReady;
+@property (nonatomic, assign) BOOL hasIconState;
 @property (nonatomic, copy) NSString *statusText;
+@property (nonatomic, copy) NSString *lastMenuTitle;
 @end
 
 static SMMenuHandler *g_menu = nil;
@@ -2075,9 +2411,17 @@ static SMMenuHandler *g_menu = nil;
 }
 
 - (void)syncMenu {
-    _item.button.image = summon_menu_icon(_ready);
+    if (!_hasIconState || _lastIconReady != _ready) {
+        _item.button.image = summon_menu_icon(_ready);
+        _lastIconReady = _ready;
+        _hasIconState = YES;
+    }
     NSString *lbl = (_statusText.length > 0) ? _statusText : (_ready ? @"Ready" : @"Setup Needed");
-    _statusEntry.title = [NSString stringWithFormat:@"Status: %@", lbl];
+    NSString *full = [NSString stringWithFormat:@"Status: %@", lbl];
+    if (![_lastMenuTitle isEqualToString:full]) {
+        _statusEntry.title = full;
+        _lastMenuTitle = full;
+    }
 }
 
 - (void)menuWillOpen:(NSMenu *)menu {
@@ -2202,27 +2546,39 @@ int32_t sm_host_scan_targets(uint8_t *out, size_t cap) {
                 AXUIElementSetMessagingTimeout(axApp, 0.06f);
                 CFTypeRef val = NULL;
                 if (AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute, &val) == kAXErrorSuccess && val) {
-                    NSArray *wins = (__bridge NSArray *)val;
-                    for (id wObj in wins) {
-                        AXUIElementRef w = (__bridge AXUIElementRef)wObj;
-                        AXUIElementSetMessagingTimeout(w, 0.06f);
-                        CFTypeRef tRef = NULL;
-                        NSString *title = @"";
-                        if (AXUIElementCopyAttributeValue(w, kAXTitleAttribute, &tRef) == kAXErrorSuccess && tRef) {
-                            title = (__bridge_transfer NSString *)tRef;
+                    if (CFGetTypeID(val) == CFArrayGetTypeID()) {
+                        NSArray *wins = (__bridge NSArray *)val;
+                        for (id wObj in wins) {
+                            if (CFGetTypeID((__bridge CFTypeRef)wObj) != AXUIElementGetTypeID()) continue;
+                            AXUIElementRef w = (__bridge AXUIElementRef)wObj;
+                            AXUIElementSetMessagingTimeout(w, 0.06f);
+                            CFTypeRef tRef = NULL;
+                            NSString *title = @"";
+                            if (AXUIElementCopyAttributeValue(w, kAXTitleAttribute, &tRef) == kAXErrorSuccess && tRef) {
+                                if (CFGetTypeID(tRef) == CFStringGetTypeID()) {
+                                    title = (__bridge_transfer NSString *)tRef;
+                                } else {
+                                    CFRelease(tRef);
+                                }
+                            }
+                            if (title.length == 0) continue;
+                            CFTypeRef mRef = NULL;
+                            BOOL isMin = NO;
+                            if (AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute, &mRef) == kAXErrorSuccess && mRef) {
+                                CFTypeID tid = CFGetTypeID(mRef);
+                                if (tid == CFBooleanGetTypeID()) {
+                                    isMin = CFBooleanGetValue((CFBooleanRef)mRef) ? YES : NO;
+                                } else if (tid == CFNumberGetTypeID()) {
+                                    isMin = [(__bridge NSNumber *)mRef boolValue];
+                                }
+                                CFRelease(mRef);
+                            }
+                            NSInteger idx = (NSInteger)newAxWins.count;
+                            [newAxWins addObject:wObj];
+                            [tsv appendFormat:@"1\t%d\t%ld\t%d\t%@\t%@\t%@\n",
+                                app.processIdentifier, (long)idx, isMin ? 1 : 0,
+                                sanitize_tsv(name), sanitize_tsv(title), sanitize_tsv(path)];
                         }
-                        if (title.length == 0) continue;
-                        CFTypeRef mRef = NULL;
-                        BOOL isMin = NO;
-                        if (AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute, &mRef) == kAXErrorSuccess && mRef) {
-                            isMin = [(__bridge NSNumber *)mRef boolValue];
-                            CFRelease(mRef);
-                        }
-                        NSInteger idx = (NSInteger)newAxWins.count;
-                        [newAxWins addObject:wObj];
-                        [tsv appendFormat:@"1\t%d\t%ld\t%d\t%@\t%@\t%@\n",
-                            app.processIdentifier, (long)idx, isMin ? 1 : 0,
-                            sanitize_tsv(name), sanitize_tsv(title), sanitize_tsv(path)];
                     }
                     CFRelease(val);
                 }
@@ -2243,7 +2599,12 @@ int32_t sm_host_scan_targets(uint8_t *out, size_t cap) {
 
         NSData *utf8 = [tsv dataUsingEncoding:NSUTF8StringEncoding];
         size_t n = utf8.length;
-        if (n > cap) n = cap;
+        if (n > cap) {
+            const uint8_t *bytes = (const uint8_t *)utf8.bytes;
+            size_t cut = cap;
+            while (cut > 0 && bytes[cut - 1] != '\n') cut--;
+            n = cut;
+        }
         if (n > 0) memcpy(out, utf8.bytes, n);
         return (int32_t)n;
     }
@@ -2263,6 +2624,9 @@ static void open_url_async(NSURL *url) {
 static void raise_ax_window(pid_t pid, AXUIElementRef specific, BOOL unmin) {
     if (!AXIsProcessTrusted()) return;
     if (specific) {
+        if (CFGetTypeID(specific) != AXUIElementGetTypeID()) return;
+        pid_t elPid = 0;
+        if (AXUIElementGetPid(specific, &elPid) != kAXErrorSuccess || elPid != pid) return;
         AXUIElementSetMessagingTimeout(specific, 0.08f);
         if (unmin) AXUIElementSetAttributeValue(specific, kAXMinimizedAttribute, kCFBooleanFalse);
         AXUIElementSetAttributeValue(specific, kAXMainAttribute, kCFBooleanTrue);
@@ -2272,12 +2636,15 @@ static void raise_ax_window(pid_t pid, AXUIElementRef specific, BOOL unmin) {
     AXUIElementRef axApp = AXUIElementCreateApplication(pid);
     AXUIElementSetMessagingTimeout(axApp, 0.08f);
     CFTypeRef target = NULL;
-    if (AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute, &target) != kAXErrorSuccess || !target) {
+    if (AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute, &target) != kAXErrorSuccess || !target || CFGetTypeID(target) != AXUIElementGetTypeID()) {
+        if (target) { CFRelease(target); target = NULL; }
         CFTypeRef winsRef = NULL;
         if (AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
-            NSArray *arr = (__bridge NSArray *)winsRef;
-            if (arr.count > 0) {
-                target = CFRetain((__bridge CFTypeRef)arr[0]);
+            if (CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
+                NSArray *arr = (__bridge NSArray *)winsRef;
+                if (arr.count > 0 && CFGetTypeID((__bridge CFTypeRef)arr[0]) == AXUIElementGetTypeID()) {
+                    target = CFRetain((__bridge CFTypeRef)arr[0]);
+                }
             }
             CFRelease(winsRef);
         }
@@ -2287,7 +2654,11 @@ static void raise_ax_window(pid_t pid, AXUIElementRef specific, BOOL unmin) {
         AXUIElementSetMessagingTimeout(w, 0.08f);
         CFTypeRef mRef = NULL;
         if (AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute, &mRef) == kAXErrorSuccess && mRef) {
-            if ([(__bridge NSNumber *)mRef boolValue]) {
+            BOOL isMin = NO;
+            CFTypeID tid = CFGetTypeID(mRef);
+            if (tid == CFBooleanGetTypeID()) isMin = CFBooleanGetValue((CFBooleanRef)mRef) ? YES : NO;
+            else if (tid == CFNumberGetTypeID()) isMin = [(__bridge NSNumber *)mRef boolValue];
+            if (isMin) {
                 AXUIElementSetAttributeValue(w, kAXMinimizedAttribute, kCFBooleanFalse);
             }
             CFRelease(mRef);
@@ -2310,13 +2681,12 @@ void sm_host_activate_target(int32_t kind, int32_t pid, int32_t win_idx,
             return;
         }
         NSRunningApplication *app = pid > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:pid] : nil;
-        if (!app) {
+        if (!app || app.isTerminated) {
             open_url_async(url);
             return;
         }
         [app unhide];
         [app activateWithOptions:0];
-        if (url && !app.isActive) open_url_async(url);
 
         id axObj = nil;
         if (kind == SM_KIND_WINDOW && win_idx >= 0) {
@@ -2327,7 +2697,8 @@ void sm_host_activate_target(int32_t kind, int32_t pid, int32_t win_idx,
         AXUIElementRef specific = axObj ? (__bridge AXUIElementRef)axObj : NULL;
         raise_ax_window(pid, specific, YES);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.025 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            raise_ax_window(pid, specific, NO);
+            AXUIElementRef sp = axObj ? (__bridge AXUIElementRef)axObj : NULL;
+            raise_ax_window(pid, sp, NO);
         });
     });
 }
@@ -2367,12 +2738,6 @@ void sm_host_request_ax(void) {
     push_event(SM_EV_PERM_CHANGED, 0, 0, NULL);
 }
 
-void sm_host_request_listen(void) {
-    CGRequestListenEventAccess();
-    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"]];
-    push_event(SM_EV_PERM_CHANGED, 0, 0, NULL);
-}
-
 void sm_host_reveal_app(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSString *bundle = NSBundle.mainBundle.bundlePath;
@@ -2392,40 +2757,49 @@ void sm_host_set_launch_at_login(int32_t enabled) {
         sm_log_cstr("launch_at_login=false");
         return;
     }
+    NSString *bundlePath = NSBundle.mainBundle.bundlePath;
+    if (![bundlePath hasSuffix:@".app"] || !NSBundle.mainBundle.executablePath) {
+        sm_log_cstr("launch_at_login=skipped_not_bundled");
+        return;
+    }
+    NSString *execPath = NSBundle.mainBundle.executablePath;
     NSString *dir = path.stringByDeletingLastPathComponent;
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *execPath = @"/Applications/Summon.app/Contents/MacOS/Summon";
-    if (![NSFileManager.defaultManager fileExistsAtPath:execPath]) {
-        if ([NSBundle.mainBundle.bundlePath hasSuffix:@".app"] && NSBundle.mainBundle.executablePath) {
-            execPath = NSBundle.mainBundle.executablePath;
-        }
-    }
     NSDictionary *plist = @{
         @"Label": kLaunchAgentLabel,
         @"ProgramArguments": @[execPath],
         @"RunAtLoad": @YES,
         @"KeepAlive": @NO,
     };
-    [plist writeToFile:path atomically:YES];
-    sm_log_fmt(@"launch_at_login=true exec=%@", execPath);
+    BOOL ok = [plist writeToFile:path atomically:YES];
+    sm_log_fmt(@"launch_at_login=%s exec=%@", ok ? "true" : "write_failed", execPath);
 }
 
 void sm_host_ensure_armed(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         BOOL changed = NO;
         AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
-        if (st == AVAuthorizationStatusAuthorized && !g_audio_running) {
+        if (st == AVAuthorizationStatusAuthorized && atomic_load(&g_warm_mic) && !g_audio_running) {
             start_audio_if_authorized();
             changed = YES;
         }
         BOOL ax = AXIsProcessTrusted();
         BOOL listen = CGPreflightListenEventAccess();
+        if (g_tap && !CFMachPortIsValid(g_tap)) {
+            sm_log_cstr("hotkey_tap_invalid_restarting");
+            stop_tap();
+            changed = YES;
+        }
         if (!g_tap && (ax || listen)) {
             start_tap(ax);
             changed = YES;
         } else if (g_tap && ax && !g_tap_active) {
             stop_tap();
             start_tap(YES);
+            changed = YES;
+        } else if (g_tap && !ax && g_tap_active) {
+            stop_tap();
+            if (listen) start_tap(NO);
             changed = YES;
         }
         if (changed) {
@@ -2538,12 +2912,19 @@ int32_t sm_host_init(void) {
         }];
         g_audio_obs = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
             (void)n;
+            pthread_mutex_lock(&g_audio_mu);
+            g_ring_w = 0;
+            g_ring_count = 0;
+            pthread_mutex_unlock(&g_audio_mu);
             if (g_audio_running) {
                 [g_audio_engine.inputNode removeTapOnBus:0];
                 [g_audio_engine stop];
                 g_audio_running = NO;
+            }
+            if (atomic_load(&g_warm_mic)) {
                 start_audio_if_authorized();
             }
+            push_event(SM_EV_PERM_CHANGED, 0, 0, NULL);
         }];
         sm_host_ensure_armed();
     });
@@ -2556,7 +2937,7 @@ int32_t sm_host_init(void) {
         sm_host_start_model_download();
     }
 
-    sm_log_fmt(@"summon_starting pid=%d backend=blood_v0.1", getpid());
+    sm_log_fmt(@"summon_starting pid=%d version=0.3.0 backend=blood", getpid());
     return 1;
 }
 
@@ -2570,7 +2951,8 @@ void sm_host_shutdown(void) {
     if (g_asr_q) {
         dispatch_sync(g_asr_q, ^{
             if (g_asr_stream) { sm_asr_stream_free(g_asr_stream); g_asr_stream = 0; }
-            if (g_asr_rec) { sm_asr_destroy(g_asr_rec); g_asr_rec = 0; }
+            uint64_t rec = atomic_exchange(&g_asr_rec, 0);
+            if (rec) sm_asr_destroy(rec);
         });
     }
     if (g_wake_r >= 0) { close(g_wake_r); g_wake_r = -1; }

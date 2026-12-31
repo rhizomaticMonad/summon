@@ -83,12 +83,21 @@ static uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static size_t utf8_safe_prefix(const char *src, size_t len, size_t cap) {
+    if (len <= cap) return len;
+    size_t cut = cap;
+    while (cut > 0 && ((unsigned char)src[cut] & 0xC0u) == 0x80u) {
+        cut--;
+    }
+    return cut;
+}
+
 static size_t trim_copy_utf8(const char *src, uint8_t *dst, size_t cap) {
     if (!src || !dst || cap == 0) return 0;
     while (*src && isspace((unsigned char)*src)) src++;
     size_t len = strlen(src);
     while (len > 0 && isspace((unsigned char)src[len - 1])) len--;
-    if (len > cap) len = cap;
+    len = utf8_safe_prefix(src, len, cap);
     if (len > 0) memcpy(dst, src, len);
     return len;
 }
@@ -268,6 +277,7 @@ int32_t sm_wav_read_16k_mono(const uint8_t *path_b, size_t path_len, float *out,
 
     size_t off = 12;
     uint16_t audio_fmt = 1, channels = 1, bits = 16;
+    uint32_t sample_rate = 0;
     size_t data_start = 0, data_len = 0;
     while (off + 8 <= got) {
         uint32_t csize = rd_u32(buf + off + 4);
@@ -275,6 +285,7 @@ int32_t sm_wav_read_16k_mono(const uint8_t *path_b, size_t path_len, float *out,
         if (memcmp(buf + off, "fmt ", 4) == 0 && csize >= 16 && body + 16 <= got) {
             audio_fmt = rd_u16(buf + body);
             channels = rd_u16(buf + body + 2);
+            sample_rate = rd_u32(buf + body + 4);
             bits = rd_u16(buf + body + 14);
         } else if (memcmp(buf + off, "data", 4) == 0) {
             data_start = body;
@@ -285,7 +296,7 @@ int32_t sm_wav_read_16k_mono(const uint8_t *path_b, size_t path_len, float *out,
         off = body + csize + (csize & 1u);
     }
 
-    if (data_start == 0 || data_len == 0 || audio_fmt != 1 || bits != 16 || channels < 1) {
+    if (data_start == 0 || data_len == 0 || audio_fmt != 1 || bits != 16 || channels < 1 || sample_rate != 16000) {
         free(buf);
         return -1;
     }
@@ -295,8 +306,12 @@ int32_t sm_wav_read_16k_mono(const uint8_t *path_b, size_t path_len, float *out,
     if (frames > max_samples) frames = max_samples;
     for (size_t i = 0; i < frames; i++) {
         const uint8_t *p = buf + data_start + i * frame_bytes;
-        int16_t raw = (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-        out[i] = (float)raw / 32768.0f;
+        float sum = 0.0f;
+        for (uint16_t ch = 0; ch < channels; ch++) {
+            int16_t raw = (int16_t)((uint16_t)p[ch * 2u] | ((uint16_t)p[ch * 2u + 1u] << 8));
+            sum += (float)raw / 32768.0f;
+        }
+        out[i] = sum / (float)channels;
     }
     free(buf);
     return (int32_t)frames;
